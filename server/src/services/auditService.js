@@ -18,6 +18,8 @@ function extractClientIp(req) {
 
 /**
  * Appends an immutable audit entry to the AuditLog collection.
+ * Supports an optional Mongoose `session` for transactional writes while
+ * keeping non-transactional call sites unchanged.
  * Errors propagate to the caller so audit failures are never silently swallowed.
  */
 async function recordAuditLog({
@@ -29,8 +31,9 @@ async function recordAuditLog({
   status = 'success',
   ipAddress = null,
   metadata = {},
+  session = undefined,
 }) {
-  return AuditLog.create({
+  const entry = {
     actor,
     actorType,
     action,
@@ -39,7 +42,14 @@ async function recordAuditLog({
     status,
     ipAddress,
     metadata,
-  });
+  };
+
+  if (session) {
+    const created = await AuditLog.create([entry], { session });
+    return Array.isArray(created) ? created[0] : created;
+  }
+
+  return AuditLog.create(entry);
 }
 
 module.exports = {

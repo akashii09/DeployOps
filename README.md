@@ -106,7 +106,22 @@ Edit `server/.env` with your own credentials:
 Optional frontend environment override:
 - By default, `client/src/services/axiosClient.js` targets `http://localhost:5001/api`. You can override this with `VITE_API_BASE_URL` in a `client/.env` file if needed.
 
-### 3. Run Locally
+### 3. First Admin Setup
+Public registration (`POST /api/auth/register`) creates read-only `viewer` accounts only. To bootstrap the initial `admin` account on a fresh database, run the one-time CLI seed command:
+
+```bash
+cd server
+ADMIN_NAME="Your Name" ADMIN_EMAIL="admin@example.com" ADMIN_PASSWORD="your-strong-password" npm run seed:admin
+```
+
+- `MONGO_URI` must be configured in the server runtime environment or `server/.env`.
+- `ADMIN_NAME` (`2–80` characters), `ADMIN_EMAIL`, and `ADMIN_PASSWORD` (`8–128` characters) are supplied through runtime environment variables.
+- Never commit `.env` files or real credentials.
+- Run the bootstrap command once only, and do not run it concurrently.
+- Admin creation and its `ADMIN_SEEDED` audit event execute within a MongoDB transaction, so the MongoDB deployment must support transactions (a replica set, as with MongoDB Atlas).
+- Once the first admin exists, the CLI does not need to be run again and refuses to overwrite or reset existing accounts.
+
+### 4. Run Locally
 Start the backend API server (requires a valid `MONGO_URI` and `JWT_SECRET` in `server/.env`):
 ```bash
 npm --prefix server run dev
@@ -157,11 +172,10 @@ Code0 was used as a development and review assistant during key design and audit
 
 ---
 
-## Demo and Screenshots
+## Repository and Screenshots
 
-- **Demo video**: Not added yet.
+- **GitHub repository**: https://github.com/akashii09/DeployOps
 - **Application screenshots**: To be added.
-- **GitHub repository**: URL to be added after the public repository is created.
 
 ---
 
