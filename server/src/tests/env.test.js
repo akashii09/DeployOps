@@ -35,26 +35,76 @@ describe('JWT and environment configuration (env.js)', () => {
     assert.equal(fallbackExpiryEnv.jwtExpiresIn, '30m');
   });
 
-  it('requires JWT_SECRET for startup validation without exposing secret values', () => {
+  it('requires JWT_SECRET of at least 32 non-whitespace characters for startup validation without exposing secret values', () => {
+    assert.equal(env.MIN_JWT_SECRET_LENGTH, 32);
+
+    // Missing secret
     assert.throws(
       () => env.validateStartupEnv({ JWT_EXPIRES_IN: '30m' }),
       /JWT_SECRET environment variable is required/
     );
 
+    // Empty secret
     assert.throws(
-      () => env.validateStartupEnv({ JWT_SECRET: '   ' }),
+      () => env.validateStartupEnv({ JWT_SECRET: '', JWT_EXPIRES_IN: '30m' }),
       /JWT_SECRET environment variable is required/
     );
 
-    const validated = env.validateStartupEnv({
-      JWT_SECRET: 'valid-startup-secret',
+    // Whitespace-only secret
+    assert.throws(
+      () => env.validateStartupEnv({ JWT_SECRET: '   \t\n  ' }),
+      /JWT_SECRET environment variable is required/
+    );
+
+    // Short secret (< 32 characters) and must not leak secret value
+    const shortSecret = 'short-secret-value-under-32';
+    assert.throws(
+      () => env.validateStartupEnv({ JWT_SECRET: shortSecret }),
+      (err) => {
+        assert.match(
+          err.message,
+          /JWT_SECRET must contain at least 32 non-whitespace characters/
+        );
+        assert.equal(err.message.includes(shortSecret), false);
+        return true;
+      }
+    );
+
+    // 31 non-whitespace characters (boundary below 32)
+    assert.throws(
+      () => env.validateStartupEnv({ JWT_SECRET: 'a'.repeat(31) }),
+      /JWT_SECRET must contain at least 32 non-whitespace characters/
+    );
+
+    // Padded internal whitespace cannot bypass 32 non-whitespace chars
+    assert.throws(
+      () =>
+        env.validateStartupEnv({
+          JWT_SECRET: `${'a'.repeat(16)}${' '.repeat(16)}${'b'.repeat(10)}`,
+        }),
+      /JWT_SECRET must contain at least 32 non-whitespace characters/
+    );
+
+    // Exactly 32 non-whitespace characters passes
+    const exactSecret = 'a'.repeat(32);
+    const exactValidated = env.validateStartupEnv({
+      JWT_SECRET: exactSecret,
       JWT_EXPIRES_IN: '30m',
     });
-    assert.equal(validated.jwtSecret, 'valid-startup-secret');
-    assert.equal(validated.jwtExpiresIn, '30m');
+    assert.equal(exactValidated.jwtSecret, exactSecret);
+    assert.equal(exactValidated.jwtExpiresIn, '30m');
+
+    // Longer than 32 characters passes
+    const longSecret = 'b'.repeat(48);
+    const longValidated = env.validateStartupEnv({
+      JWT_SECRET: `  ${longSecret}  `,
+      JWT_EXPIRES_IN: '30m',
+    });
+    assert.equal(longValidated.jwtSecret, longSecret);
+    assert.equal(longValidated.jwtExpiresIn, '30m');
   });
 
-  it('aborts server startup before connecting or listening if JWT validation fails', async () => {
+  it('aborts server startup before connecting or listening if JWT validation fails for missing or short secrets', async () => {
     const originalListen = app.listen;
     let connectCalled = false;
     let listenCalled = false;
@@ -75,6 +125,21 @@ describe('JWT and environment configuration (env.js)', () => {
             port: 5099,
           }),
         /JWT_SECRET environment variable is required/
+      );
+      assert.equal(connectCalled, false);
+      assert.equal(listenCalled, false);
+
+      await assert.rejects(
+        () =>
+          app.startServer({
+            validateEnv: () =>
+              env.validateStartupEnv({ JWT_SECRET: 'too-short-jwt-secret' }),
+            connect: async () => {
+              connectCalled = true;
+            },
+            port: 5099,
+          }),
+        /JWT_SECRET must contain at least 32 non-whitespace characters/
       );
       assert.equal(connectCalled, false);
       assert.equal(listenCalled, false);

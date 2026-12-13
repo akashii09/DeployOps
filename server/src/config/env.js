@@ -1,5 +1,7 @@
 require('dotenv').config();
 
+const MIN_JWT_SECRET_LENGTH = 32;
+
 /**
  * Builds configuration values from an environment map without throwing on import,
  * so offline unit tests can inspect or override config safely.
@@ -35,11 +37,19 @@ function validateStartupEnv(source = process.env) {
     );
   }
 
+  const nonWhitespaceLength = current.jwtSecret.replace(/\s+/g, '').length;
+  if (nonWhitespaceLength < MIN_JWT_SECRET_LENGTH) {
+    throw new Error(
+      `JWT_SECRET must contain at least ${MIN_JWT_SECRET_LENGTH} non-whitespace characters.`
+    );
+  }
+
   return current;
 }
 
 const env = {
   ...buildEnv(process.env),
+  MIN_JWT_SECRET_LENGTH,
   buildEnv,
   validateStartupEnv,
 };
