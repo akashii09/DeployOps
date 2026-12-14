@@ -8,6 +8,10 @@ const User = require('../models/User');
 const Service = require('../models/Service');
 const Deployment = require('../models/Deployment');
 const AuditLog = require('../models/AuditLog');
+const {
+  createDeployment,
+  updateDeploymentStatus,
+} = require('../services/deploymentService');
 
 const TEST_JWT_SECRET = 'phase4-deployments-test-jwt-secret';
 
@@ -81,8 +85,60 @@ const originalServiceFindById = Service.findById;
 const originalDeploymentCreate = Deployment.create;
 const originalDeploymentFind = Deployment.find;
 const originalDeploymentFindById = Deployment.findById;
+const originalDeploymentFindOneAndUpdate = Deployment.findOneAndUpdate;
 const originalDeploymentCountDocuments = Deployment.countDocuments;
 const originalAuditCreate = AuditLog.create;
+const originalMongooseStartSession = mongoose.startSession;
+
+function unwrapCreateDoc(payload) {
+  return Array.isArray(payload) ? payload[0] : payload;
+}
+
+function createMockSession(tracker = null) {
+  const session = {
+    id: `mock-session-${Math.random().toString(36).slice(2, 8)}`,
+    startCalls: 0,
+    commitCalls: 0,
+    abortCalls: 0,
+    endCalls: 0,
+    startTransaction() {
+      this.startCalls += 1;
+      if (tracker) tracker.startCalls += 1;
+    },
+    async commitTransaction() {
+      this.commitCalls += 1;
+      if (tracker) tracker.commitCalls += 1;
+    },
+    async abortTransaction() {
+      this.abortCalls += 1;
+      if (tracker) tracker.abortCalls += 1;
+    },
+    async endSession() {
+      this.endCalls += 1;
+      if (tracker) tracker.endCalls += 1;
+    },
+  };
+  if (tracker) {
+    tracker.sessions.push(session);
+  }
+  return session;
+}
+
+function attachAtomicDeploymentStatusMock(doc, capturedCalls = []) {
+  Deployment.findOneAndUpdate = async (filter, update, options) => {
+    capturedCalls.push({ filter, update, options });
+    if (
+      String(filter?._id) !== String(doc._id) ||
+      doc.status !== filter?.status
+    ) {
+      return null;
+    }
+
+    const setFields = update?.$set || {};
+    Object.assign(doc, setFields);
+    return new Deployment(doc.toObject());
+  };
+}
 
 function restoreModelMethods() {
   User.findById = async (id) => usersById.get(String(id)) || null;
@@ -91,14 +147,17 @@ function restoreModelMethods() {
   Deployment.create = originalDeploymentCreate;
   Deployment.find = originalDeploymentFind;
   Deployment.findById = originalDeploymentFindById;
+  Deployment.findOneAndUpdate = originalDeploymentFindOneAndUpdate;
   Deployment.countDocuments = originalDeploymentCountDocuments;
   AuditLog.create = originalAuditCreate;
+  mongoose.startSession = async () => createMockSession();
 }
 
 describe('Phase 4 Deployments API (offline HTTP tests)', () => {
   before(async () => {
     originalJwtSecret = process.env.JWT_SECRET;
     process.env.JWT_SECRET = TEST_JWT_SECRET;
+    mongoose.startSession = async () => createMockSession();
 
     await new Promise((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -116,8 +175,10 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
     Deployment.create = originalDeploymentCreate;
     Deployment.find = originalDeploymentFind;
     Deployment.findById = originalDeploymentFindById;
+    Deployment.findOneAndUpdate = originalDeploymentFindOneAndUpdate;
     Deployment.countDocuments = originalDeploymentCountDocuments;
     AuditLog.create = originalAuditCreate;
+    mongoose.startSession = originalMongooseStartSession;
 
     if (originalJwtSecret === undefined) {
       delete process.env.JWT_SECRET;
@@ -144,8 +205,17 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
     const serviceId = new mongoose.Types.ObjectId();
     const deploymentId = new mongoose.Types.ObjectId();
     const auditCalls = [];
+    const seenSessions = [];
     let persistedPayload = null;
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
 
+    mongoose.startSession = async () => createMockSession(tracker);
     Service.findById = async (id) =>
       String(id) === String(serviceId)
         ? new Service({
@@ -157,18 +227,23 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
           })
         : null;
 
-    Deployment.create = async (payload) => {
-      persistedPayload = payload;
-      return new Deployment({
+    Deployment.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      persistedPayload = docPayload;
+      seenSessions.push(opts?.session);
+      const created = new Deployment({
         _id: deploymentId,
-        ...payload,
+        ...docPayload,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
+      return Array.isArray(payload) ? [created] : created;
     };
 
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -214,6 +289,14 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
     assert.equal(auditCalls[0].targetModel, 'Deployment');
     assert.equal(String(auditCalls[0].targetId), String(deploymentId));
     assert.equal(auditCalls[0].status, 'success');
+
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
   });
 
   it('Developer creates a deployment for their own active service', async () => {
@@ -229,11 +312,14 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
         owner: devOneId,
       });
 
-    Deployment.create = async (payload) =>
-      new Deployment({
+    Deployment.create = async (payload) => {
+      const docPayload = unwrapCreateDoc(payload);
+      const created = new Deployment({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...docPayload,
       });
+      return Array.isArray(payload) ? [created] : created;
+    };
 
     AuditLog.create = async (entry) => entry;
 
@@ -618,7 +704,6 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
       status: 'pending',
       initiatedBy: devOneId,
     });
-    doc.save = async () => doc;
 
     Service.findById = async () =>
       new Service({
@@ -628,10 +713,12 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
         isActive: true,
         owner: devOneId,
       });
-    Deployment.findById = async () => doc;
+    Deployment.findById = async () => new Deployment(doc.toObject());
+    attachAtomicDeploymentStatusMock(doc);
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     // pending -> in_progress sets startedAt
@@ -688,8 +775,8 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
       status: 'pending',
       initiatedBy: devOneId,
     });
-    failedDoc.save = async () => failedDoc;
-    Deployment.findById = async () => failedDoc;
+    Deployment.findById = async () => new Deployment(failedDoc.toObject());
+    attachAtomicDeploymentStatusMock(failedDoc);
 
     const directFailRes = await fetch(
       `${baseUrl}/api/deployments/${failedDoc._id}/status`,
@@ -806,11 +893,14 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
         isActive: true,
         owner: adminId,
       });
-    Deployment.create = async (payload) =>
-      new Deployment({
+    Deployment.create = async (payload) => {
+      const docPayload = unwrapCreateDoc(payload);
+      const created = new Deployment({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...docPayload,
       });
+      return Array.isArray(payload) ? [created] : created;
+    };
     AuditLog.create = async () => {
       throw new Error('Audit write failed');
     };
@@ -829,6 +919,194 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
     });
 
     assert.equal(res.status, 500);
+  });
+
+  it('aborts createDeployment transaction on audit failure, rolls back Deployment, returns sanitized 500, and retries without duplicates', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    // In-memory staged vs. committed simulation for transactional rollback verification.
+    const committedDeployments = [];
+    let stagedDeployments = [];
+    const committedAudits = [];
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        for (const dep of stagedDeployments) {
+          committedDeployments.push(dep);
+        }
+        stagedDeployments = [];
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedDeployments = [];
+        await origAbort();
+      };
+      return session;
+    };
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'rollback-deploy-svc',
+        environment: 'production',
+        isActive: true,
+        owner: devOneId,
+      });
+    Deployment.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      const created = new Deployment({
+        _id: new mongoose.Types.ObjectId(),
+        ...docPayload,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      stagedDeployments.push(created);
+      return Array.isArray(payload) ? [created] : created;
+    };
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Sensitive internal DEPLOYMENT_CREATED DB error');
+    };
+
+    const failRes = await fetch(`${baseUrl}/api/deployments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        service: String(serviceId),
+        version: 'v4.0.0',
+        commitSha: 'fedcba1',
+      }),
+    });
+    const failBody = await failRes.json();
+
+    assert.equal(failRes.status, 500);
+    assert.equal(failBody.success, false);
+    assert.equal(failBody.message, 'Internal server error');
+    assert.equal(
+      JSON.stringify(failBody).includes('Sensitive internal DEPLOYMENT_CREATED DB error'),
+      false
+    );
+    assert.equal(committedDeployments.length, 0);
+    assert.equal(stagedDeployments.length, 0);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
+    // Retry after audit recovery creates exactly one committed deployment.
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      committedAudits.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const retryRes = await fetch(`${baseUrl}/api/deployments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        service: String(serviceId),
+        version: 'v4.0.0',
+        commitSha: 'fedcba1',
+      }),
+    });
+    const retryBody = await retryRes.json();
+
+    assert.equal(retryRes.status, 201);
+    assert.equal(retryBody.data.version, 'v4.0.0');
+    assert.equal(retryBody.data.status, 'pending');
+    assert.equal(committedDeployments.length, 1);
+    assert.equal(committedAudits.length, 1);
+    assert.equal(committedAudits[0].entry.action, 'DEPLOYMENT_CREATED');
+    assert.equal(committedAudits[0].session, tracker.sessions[1]);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('createDeployment reuses caller transaction session without starting nested transactions', async () => {
+    const serviceId = new mongoose.Types.ObjectId();
+    const outerTracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const outerSession = createMockSession(outerTracker);
+    let startSessionCalled = false;
+    const seenSessions = [];
+
+    mongoose.startSession = async () => {
+      startSessionCalled = true;
+      return createMockSession();
+    };
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'outer-session-deploy-svc',
+        environment: 'staging',
+        isActive: true,
+        owner: devOneId,
+      });
+    Deployment.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      return [
+        new Deployment({
+          _id: new mongoose.Types.ObjectId(),
+          ...docPayload,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      ];
+    };
+    AuditLog.create = async (entry, opts) => {
+      seenSessions.push(opts?.session);
+      return entry;
+    };
+
+    const created = await createDeployment({
+      data: {
+        service: String(serviceId),
+        version: 'v2.5.0',
+        commitSha: '1122334',
+      },
+      currentUser: usersById.get(String(devOneId)),
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+
+    assert.equal(created.version, 'v2.5.0');
+    assert.equal(created.status, 'pending');
+    assert.equal(startSessionCalled, false);
+    assert.equal(outerTracker.startCalls, 0);
+    assert.equal(outerTracker.commitCalls, 0);
+    assert.equal(outerTracker.abortCalls, 0);
+    assert.equal(outerTracker.endCalls, 0);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === outerSession));
   });
 
   it('allows Admin and Viewer global deployment reads across services', async () => {
@@ -907,8 +1185,8 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
       status: 'pending',
       initiatedBy: devOneId,
     });
-    pendingDoc.save = async () => pendingDoc;
-    Deployment.findById = async () => pendingDoc;
+    Deployment.findById = async () => new Deployment(pendingDoc.toObject());
+    attachAtomicDeploymentStatusMock(pendingDoc);
 
     // Both Admin and Developer are blocked from moving pending -> in_progress on an inactive service
     for (const token of [adminToken, devOneToken]) {
@@ -954,8 +1232,8 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
         initiatedBy: devOneId,
         startedAt: new Date(Date.now() - 1000),
       });
-      runningDoc.save = async () => runningDoc;
-      Deployment.findById = async () => runningDoc;
+      Deployment.findById = async () => new Deployment(runningDoc.toObject());
+      attachAtomicDeploymentStatusMock(runningDoc);
 
       const finishRes = await fetch(
         `${baseUrl}/api/deployments/${runningDoc._id}/status`,
@@ -973,5 +1251,414 @@ describe('Phase 4 Deployments API (offline HTTP tests)', () => {
       assert.equal(finishBody.data.status, targetStatus);
       assert.ok(finishBody.data.finishedAt);
     }
+  });
+
+  it('prevents lost updates on competing in_progress -> successful and in_progress -> failed transitions with 409 and writes one audit log', async () => {
+    const devOneToken = signToken(usersById.get(String(devOneId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+    const auditCalls = [];
+    const capturedUpdates = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+
+    mongoose.startSession = async () => createMockSession(tracker);
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'payments-api',
+        environment: 'production',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    const startedAt = new Date('2026-12-10T09:00:00.000Z');
+    const doc = new Deployment({
+      _id: deploymentId,
+      service: serviceId,
+      environment: 'production',
+      version: 'v3.0.0',
+      commitSha: 'abc1234',
+      status: 'in_progress',
+      initiatedBy: devOneId,
+      startedAt,
+      finishedAt: null,
+    });
+
+    // Barrier forces both concurrent requests to read `in_progress` before either updates.
+    let releaseReads;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCount = 0;
+
+    Deployment.findById = async () => {
+      const snapshot = new Deployment(doc.toObject());
+      readCount += 1;
+      if (readCount === 2) {
+        releaseReads();
+      }
+      await bothReadPromise;
+      return snapshot;
+    };
+
+    attachAtomicDeploymentStatusMock(doc, capturedUpdates);
+
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const [successRes, failedRes] = await Promise.all([
+      fetch(`${baseUrl}/api/deployments/${deploymentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({ status: 'successful' }),
+      }),
+      fetch(`${baseUrl}/api/deployments/${deploymentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({ status: 'failed' }),
+      }),
+    ]);
+
+    const successBody = await successRes.json();
+    const failedBody = await failedRes.json();
+    const results = [
+      { status: successRes.status, body: successBody, target: 'successful' },
+      { status: failedRes.status, body: failedBody, target: 'failed' },
+    ];
+
+    const winner = results.find((r) => r.status === 200);
+    const loser = results.find((r) => r.status === 409);
+
+    assert.ok(winner, 'Expected exactly one request to succeed with 200');
+    assert.ok(loser, 'Expected competing stale request to fail with 409');
+    assert.equal(loser.body.success, false);
+    assert.match(
+      loser.body.message,
+      /Deployment status was updated by another request/i
+    );
+    assert.equal(doc.status, winner.target);
+    assert.equal(winner.body.data.status, winner.target);
+    assert.ok(winner.body.data.finishedAt);
+
+    assert.equal(capturedUpdates.length, 2);
+    for (const call of capturedUpdates) {
+      assert.deepEqual(call.filter, {
+        _id: deploymentId,
+        status: 'in_progress',
+      });
+      assert.equal(call.options.new, true);
+      assert.equal(call.options.runValidators, true);
+      assert.ok(call.options.session);
+    }
+
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].entry.action, 'DEPLOYMENT_STATUS_CHANGED');
+    assert.equal(auditCalls[0].entry.metadata.previousStatus, 'in_progress');
+    assert.equal(auditCalls[0].entry.metadata.newStatus, winner.target);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('prevents concurrent pending -> in_progress and pending -> failed overwrite with 409', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+    const auditCalls = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'worker-svc',
+        environment: 'staging',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    const doc = new Deployment({
+      _id: deploymentId,
+      service: serviceId,
+      environment: 'staging',
+      version: 'v1.4.0',
+      commitSha: 'def5678',
+      status: 'pending',
+      initiatedBy: adminId,
+    });
+
+    let releaseReads;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCount = 0;
+
+    Deployment.findById = async () => {
+      const snapshot = new Deployment(doc.toObject());
+      readCount += 1;
+      if (readCount === 2) {
+        releaseReads();
+      }
+      await bothReadPromise;
+      return snapshot;
+    };
+
+    attachAtomicDeploymentStatusMock(doc);
+
+    AuditLog.create = async (entry) => {
+      auditCalls.push(unwrapCreateDoc(entry));
+      return entry;
+    };
+
+    const [startRes, failRes] = await Promise.all([
+      fetch(`${baseUrl}/api/deployments/${deploymentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'in_progress' }),
+      }),
+      fetch(`${baseUrl}/api/deployments/${deploymentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'failed' }),
+      }),
+    ]);
+
+    const outcomes = [
+      { status: startRes.status, body: await startRes.json(), target: 'in_progress' },
+      { status: failRes.status, body: await failRes.json(), target: 'failed' },
+    ];
+    const winner = outcomes.find((o) => o.status === 200);
+    const loser = outcomes.find((o) => o.status === 409);
+
+    assert.ok(winner);
+    assert.ok(loser);
+    assert.equal(doc.status, winner.target);
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].metadata.previousStatus, 'pending');
+    assert.equal(auditCalls[0].metadata.newStatus, winner.target);
+  });
+
+  it('aborts transaction, rolls back deployment status, and propagates session when audit logging fails or status is stale', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-deploy-svc',
+        environment: 'production',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    // 1. Audit failure rolls back transactional status mutation
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      const seenSessions = [];
+
+      // Committed vs staged store simulation to verify rollback on abort
+      let committedDoc = new Deployment({
+        _id: deploymentId,
+        service: serviceId,
+        environment: 'production',
+        version: 'v2.0.0',
+        commitSha: '1234567',
+        status: 'pending',
+        initiatedBy: adminId,
+      });
+      let stagedDoc = null;
+
+      mongoose.startSession = async () => {
+        const session = createMockSession(tracker);
+        const origCommit = session.commitTransaction.bind(session);
+        const origAbort = session.abortTransaction.bind(session);
+        session.commitTransaction = async () => {
+          if (stagedDoc) {
+            committedDoc = stagedDoc;
+            stagedDoc = null;
+          }
+          await origCommit();
+        };
+        session.abortTransaction = async () => {
+          stagedDoc = null;
+          await origAbort();
+        };
+        return session;
+      };
+
+      Deployment.findById = async () => new Deployment(committedDoc.toObject());
+      Deployment.findOneAndUpdate = async (filter, update, opts) => {
+        seenSessions.push(opts?.session);
+        if (
+          String(filter?._id) !== String(committedDoc._id) ||
+          committedDoc.status !== filter?.status
+        ) {
+          return null;
+        }
+        stagedDoc = new Deployment({
+          ...committedDoc.toObject(),
+          ...update.$set,
+        });
+        return new Deployment(stagedDoc.toObject());
+      };
+      AuditLog.create = async (_entry, opts) => {
+        seenSessions.push(opts?.session);
+        throw new Error('Deployment audit log write failed');
+      };
+
+      const res = await fetch(
+        `${baseUrl}/api/deployments/${deploymentId}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ status: 'in_progress' }),
+        }
+      );
+
+      assert.equal(res.status, 500);
+      assert.equal(committedDoc.status, 'pending');
+      assert.equal(committedDoc.startedAt, null);
+      assert.equal(tracker.startCalls, 1);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+      assert.equal(seenSessions.length, 2);
+      assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+    }
+
+    // 2. Stale conditional update returns null -> 409, abort, zero audit writes
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      let auditCalled = false;
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Deployment.findById = async () =>
+        new Deployment({
+          _id: deploymentId,
+          service: serviceId,
+          environment: 'production',
+          version: 'v2.0.0',
+          commitSha: '1234567',
+          status: 'pending',
+          initiatedBy: adminId,
+        });
+      Deployment.findOneAndUpdate = async () => null;
+      AuditLog.create = async () => {
+        auditCalled = true;
+        return [];
+      };
+
+      const res = await fetch(
+        `${baseUrl}/api/deployments/${deploymentId}/status`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ status: 'in_progress' }),
+        }
+      );
+
+      assert.equal(res.status, 409);
+      assert.equal(auditCalled, false);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+    }
+  });
+
+  it('reuses caller transaction session without starting nested transactions', async () => {
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+    const outerTracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const outerSession = createMockSession(outerTracker);
+    let startSessionCalled = false;
+    const seenSessions = [];
+
+    mongoose.startSession = async () => {
+      startSessionCalled = true;
+      return createMockSession();
+    };
+
+    const doc = new Deployment({
+      _id: deploymentId,
+      service: serviceId,
+      environment: 'production',
+      version: 'v2.1.0',
+      commitSha: 'abcdef3',
+      status: 'pending',
+      initiatedBy: adminId,
+    });
+
+    Deployment.findById = async () => new Deployment(doc.toObject());
+    Deployment.findOneAndUpdate = async (filter, update, opts) => {
+      seenSessions.push(opts?.session);
+      if (doc.status !== filter?.status) return null;
+      Object.assign(doc, update.$set);
+      return new Deployment(doc.toObject());
+    };
+    AuditLog.create = async (entry, opts) => {
+      seenSessions.push(opts?.session);
+      return entry;
+    };
+
+    const updated = await updateDeploymentStatus({
+      id: String(deploymentId),
+      status: 'failed',
+      currentUser: usersById.get(String(adminId)),
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+
+    assert.equal(updated.status, 'failed');
+    assert.equal(startSessionCalled, false);
+    assert.equal(outerTracker.startCalls, 0);
+    assert.equal(outerTracker.commitCalls, 0);
+    assert.equal(outerTracker.abortCalls, 0);
+    assert.equal(outerTracker.endCalls, 0);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === outerSession));
   });
 });

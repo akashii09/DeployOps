@@ -20,7 +20,8 @@ DeployOps is a MERN-stack Cloud Deployment and Incident Management MVP built to 
   - Create pending deployment records (`version`, `commitSha`, `branch`, `releaseNotes`) for active services and transition them through a simulated workflow lifecycle (`pending` -> `in_progress` -> `successful` / `failed`).
   - *Note*: Deployments track state transitions in MongoDB only; DeployOps does not provision cloud infrastructure or trigger real CI/CD pipelines.
 - **Incident Management & Timeline (`/incidents`, `/incidents/:id`, `/api/incidents`)**
-  - Paginated incident listing with search, multi-field filtering, sorting, incident creation linked to active services and optional deployments, chronological read-only timeline (capped at `100` events per detail response), and lifecycle transitions (`open` -> `acknowledged` / `investigating` -> `resolved` -> `open` / `closed`) requiring a `resolutionSummary` upon resolution.
+  - Paginated incident listing with search, multi-field filtering, sorting, and incident creation linked to active services and optional deployments.
+  - Incident detail view supports editing (`title`, `severity`, `description`), developer assignment (`Admin` via the active-developer directory; owning `Developer` self-assign/unassign), post-creation deployment linking/replacement (same service only), inline timeline comments (Admin & owning Developer), chronological timeline tracking (capped at `100` events per detail response), and lifecycle transitions (`open` -> `acknowledged` / `investigating` -> `resolved` -> `open` / `closed`) requiring a `resolutionSummary` upon resolution.
 - **Admin Audit Logs Dashboard (`/audit-logs`, `GET /api/audit-logs`)**
   - Append-only `AuditLog` collection recording authentication, bootstrap, service, deployment, incident, and timeline events.
   - Admin-only UI supporting filtering (`action`, `targetModel`, `targetId`, `actor`, `actorType`, `status`, UTC `from`/`to` date range), sorting, pagination (`20` entries per page by default), and expandable sanitized JSON metadata inspection.
@@ -56,7 +57,7 @@ DeployOps/
 ├── client/                              # React + Vite frontend
 │   ├── src/
 │   │   ├── components/                  # Route guards, KPI/status badges, forms, modals
-│   │   │   └── incidents/               # Incident creation and status modals
+│   │   │   └── incidents/               # Incident create, edit, status, assign, and deployment-link modals
 │   │   ├── context/                     # AuthContext session management
 │   │   ├── hooks/                       # useAuth hook
 │   │   ├── layouts/                     # AuthLayout and responsive DashboardLayout
@@ -66,21 +67,20 @@ DeployOps/
 │   ├── index.html
 │   ├── package.json
 │   └── vite.config.js
-├── server/                              # Express + Mongoose REST API
-│   ├── scripts/
-│   │   └── seedAdmin.js                 # One-time transactional first-admin bootstrap CLI
-│   ├── src/
-│   │   ├── config/                      # Environment loader/validator (env.js) & DB connection (db.js)
-│   │   ├── controllers/                 # Express request handlers
-│   │   ├── middleware/                  # authenticate, authorize, Zod validation, rate limits, errorHandler
-│   │   ├── models/                      # User, Service, Deployment, Incident, IncidentTimeline, AuditLog
-│   │   ├── routes/                      # Express routers mounted under /api/*
-│   │   ├── services/                    # Business logic, ownership enforcement, audit logging
-│   │   ├── tests/                       # Node test runner suites (node --test)
-│   │   └── utils/                       # DTO serializers, constants, ApiError
-│   ├── .env.example
-│   └── package.json
-└── docs/                                # Documentation directory
+└── server/                              # Express + Mongoose REST API
+    ├── scripts/
+    │   └── seedAdmin.js                 # One-time transactional first-admin bootstrap CLI
+    ├── src/
+    │   ├── config/                      # Environment loader/validator (env.js) & DB connection (db.js)
+    │   ├── controllers/                 # Express request handlers
+    │   ├── middleware/                  # authenticate, authorize, Zod validation, rate limits, errorHandler
+    │   ├── models/                      # User, Service, Deployment, Incident, IncidentTimeline, AuditLog
+    │   ├── routes/                      # Express routers mounted under /api/*
+    │   ├── services/                    # Business logic, ownership enforcement, audit logging
+    │   ├── tests/                       # Node test runner suites (node --test)
+    │   └── utils/                       # DTO serializers, transaction.js, constants, ApiError
+    ├── .env.example
+    └── package.json
 ```
 
 ---
@@ -179,10 +179,10 @@ Verify `GET http://localhost:5001/api/health` returns `200 OK`, then open `http:
 npm --prefix server test
 ```
 
-Runs `node --test src/tests/*.test.js`. Verified result across the 10 backend test files (`auth`, `services`, `deployments`, `incidents`, `dashboard`, `auditLogs`, `models`, `env`, `db`, `seedAdmin`):
+Runs `node --test src/tests/*.test.js`. Verified result across the 12 backend test files (`auditLogs`, `auth`, `dashboard`, `db`, `deployments`, `env`, `errorMiddleware`, `incidents`, `models`, `seedAdmin`, `services`, `users`):
 
-- **127 tests passed, 0 failed, 0 skipped across 17 suites** (`node --test`).
-- Note: These suites test HTTP endpoints, authorization, validation, serializers, transaction rollback behavior, and schemas using mocked Mongoose model operations rather than a live MongoDB Atlas cluster.
+- **173 tests passed, 0 failed, 0 skipped across 19 suites** (`node --test`).
+- Note: These suites test HTTP endpoints, authorization, validation, serializers, transaction rollback, and concurrency/conflict handling using mocked Mongoose model operations rather than a live MongoDB Atlas cluster.
 
 ### Frontend Production Build
 
@@ -190,10 +190,10 @@ Runs `node --test src/tests/*.test.js`. Verified result across the 10 backend te
 npm --prefix client run build
 ```
 
-Executes `vite build` into `client/dist/`. Verified result:
+Executes `vite build` into `client/dist/`. Current build artifacts in `client/dist/` (`Vite 8.4.2`):
 
-- **Build succeeded** with `Vite 8.4.2` (`2312` modules transformed).
-- Vite emits a chunk-size warning because the minified JavaScript bundle (`519.97 kB`) exceeds Vite's default `500 kB` threshold.
+- **Build output present**: `client/dist/assets/index-DHmucD-i.js` (`554.69 kB` / `554,689` bytes) and `client/dist/assets/index-DjSiiNwg.css` (`36.02 kB` / `36,020` bytes).
+- Because the minified JavaScript bundle exceeds Vite's default `500 kB` threshold, Vite emits an advisory chunk-size warning only; this is not a functional failure or runtime error.
 
 ---
 
@@ -208,6 +208,7 @@ Executes `vite build` into `client/dist/`. Verified result:
 | **Deployments** | `/api/deployments` | `GET /`, `GET /:id`, `POST /`, `PATCH /:id/status` | Authenticated; `admin` global, `developer` owner-scoped, `viewer` read-only |
 | **Incidents** | `/api/incidents` | `GET /`, `GET /:id`, `POST /`, `PATCH /:id`, `PATCH /:id/status`, `POST /:id/comments`, `POST /:id/link-deployment` | Authenticated; `admin` global, `developer` owner-scoped, `viewer` read-only |
 | **Audit Logs** | `/api/audit-logs` | `GET /` | Authenticated `admin` only (`403` for `developer` & `viewer`) |
+| **Users** | `/api/users` | `GET /developers` | Authenticated `admin` only (`403` for `developer` & `viewer`) |
 
 ---
 
@@ -226,7 +227,7 @@ Code0 assisted with design/code review and analysis across key architectural che
 
 - **Password Security**: `bcryptjs` (`10` salt rounds), minimum `8`-character password validation, `select: false` on `User.passwordHash`, and explicit DTO serialization excluding credentials.
 - **JWT Hardening**: Tokens pinned to `HS256` on signing and verification, `30m` default expiration, `JWT_SECRET` startup check enforcing at least `32` non-whitespace characters, and active-account verification on login and every authenticated request.
-- **Authorization & Input Validation**: Route-level `authenticate` and `authorize(...)` middleware paired with service-layer ownership verification; `.strict()` Zod schemas on bodies, params, and query strings; and regex metacharacter escaping for search queries.
+- **Authorization & Input Validation**: Route-level `authenticate` and `authorize(...)` middleware paired with service-layer ownership verification; Zod schema validation on bodies, params, and query strings (`.strict()` rejects unknown fields on core create/update/status/comment/link-deployment bodies and dashboard/audit-log queries, while Zod object parsing strips unknown keys on auth bodies, list queries, and `:id` param schemas); and regex metacharacter escaping for search queries.
 - **HTTP Hardening & Rate Limiting**: `helmet` security headers, explicit `CLIENT_URL` CORS configuration, `authRateLimiter` (`20` req / `15` min) on `/api/auth/register` and `/api/auth/login`, and `apiRateLimiter` (`300` req / `15` min) on `/api` (excluding `/api/health`).
 - **Audit Trail Safeguards**: `AuditLog` entries enforce `immutable: true` and block update/delete hooks at the Mongoose application layer, and `auditLogSerializer.js` recursively strips sensitive metadata keys (`password`, `token`, `secret`, `apiKey`, `privateKey`, `mongoUri`, `connectionString`, etc.) before returning DTOs to Admins.
 - **Frontend Safety**: Admin route and sidebar checks prevent non-admin UI requests to `/api/audit-logs`, `AbortController` + request ID guards prevent stale responses, and audit metadata renders strictly as text via `JSON.stringify` inside `<pre>` without `dangerouslySetInnerHTML`.
@@ -238,8 +239,6 @@ Code0 assisted with design/code review and analysis across key architectural che
 - **Simulated deployment lifecycle**: Deployment status transitions update MongoDB records only; there is no integration with AWS, Azure, GCP, Kubernetes, or external CI/CD runners.
 - **Mocked backend tests**: Backend unit/HTTP tests use mocked Mongoose operations; live end-to-end tests against a real MongoDB Atlas database are not automated in the suite.
 - **No automated frontend test suite**: `client/package.json` includes `dev`, `build`, and `preview` scripts only (no Vitest/React Testing Library tests or ESLint script configured yet).
-- **Incomplete incident actions in the frontend UI**: The backend implements `PATCH /api/incidents/:id` (edit/assign), `POST /api/incidents/:id/comments`, and `POST /api/incidents/:id/link-deployment`, but those actions are not yet exposed in the React UI.
-- **No user-directory API**: Because there is no endpoint listing active users by name or email, resource tables display `You` or shortened ObjectIds for owners/initiators and incident creation does not provide a developer picker dropdown.
 - **Application-level audit immutability**: `AuditLog` append-only protections operate inside Express/Mongoose middleware rather than cryptographic hash-chaining or database-level WORM storage rules.
 - **No refresh tokens or password reset**: Sessions rely on short-lived HS256 JWTs (`30m` default) stored in browser `sessionStorage`, without refresh tokens or self-service password reset.
 
@@ -247,8 +246,6 @@ Code0 assisted with design/code review and analysis across key architectural che
 
 ## Future Improvements
 
-- Expose frontend controls for incident editing/assignment, timeline comments, and post-creation deployment linking.
-- Add an authenticated user-directory endpoint (`admin`/`developer` lookup) so UI tables and assignee fields show names directly.
 - Add automated frontend unit/component tests (Vitest + React Testing Library) and optional end-to-end Playwright coverage.
 - Split the Vite frontend bundle via route-based lazy loading (`React.lazy`) to bring initial chunk sizes below `500 kB`.
 - Connect deployment state transitions to webhook or CI/CD runner integrations for real infrastructure pipelines.

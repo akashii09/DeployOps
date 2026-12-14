@@ -4,6 +4,11 @@ const User = require('../models/User');
 const ApiError = require('../utils/ApiError');
 const { serializeService } = require('../utils/serviceSerializer');
 const { recordAuditLog } = require('./auditService');
+const { runInTransaction } = require('../utils/transaction');
+
+function extractCreatedDoc(result) {
+  return Array.isArray(result) ? result[0] : result;
+}
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -47,9 +52,14 @@ function assertServiceAccess(service, currentUser, actionLabel) {
 }
 
 /**
- * Creates a new service and records an append-only AuditLog entry.
+ * Creates a new service and records an append-only AuditLog entry atomically.
  */
-async function createService({ data, currentUser, ipAddress }) {
+async function createService({
+  data,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   // Developers always own the services they create; client-supplied owner is ignored.
   let ownerId = currentUser._id;
   if (currentUser.role === 'admin' && data.owner) {
@@ -67,36 +77,49 @@ async function createService({ data, currentUser, ipAddress }) {
     );
   }
 
-  const service = await Service.create({
-    name: data.name,
-    description: data.description ?? '',
-    environment: data.environment,
-    ...(data.repositoryUrl !== undefined
-      ? { repositoryUrl: data.repositoryUrl }
-      : {}),
-    ...(data.healthCheckUrl !== undefined
-      ? { healthCheckUrl: data.healthCheckUrl }
-      : {}),
-    isActive: data.isActive !== undefined ? data.isActive : true,
-    owner: ownerId,
-  });
+  return runInTransaction(
+    async (session) => {
+      const service = extractCreatedDoc(
+        await Service.create(
+          [
+            {
+              name: data.name,
+              description: data.description ?? '',
+              environment: data.environment,
+              ...(data.repositoryUrl !== undefined
+                ? { repositoryUrl: data.repositoryUrl }
+                : {}),
+              ...(data.healthCheckUrl !== undefined
+                ? { healthCheckUrl: data.healthCheckUrl }
+                : {}),
+              isActive: data.isActive !== undefined ? data.isActive : true,
+              owner: ownerId,
+            },
+          ],
+          { session }
+        )
+      );
 
-  await recordAuditLog({
-    actor: currentUser._id,
-    actorType: 'user',
-    action: 'SERVICE_CREATED',
-    targetModel: 'Service',
-    targetId: service._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      name: service.name,
-      environment: service.environment,
-      owner: String(service.owner),
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'SERVICE_CREATED',
+        targetModel: 'Service',
+        targetId: service._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          name: service.name,
+          environment: service.environment,
+          owner: String(service.owner),
+        },
+        session,
+      });
+
+      return serializeService(service);
     },
-  });
-
-  return serializeService(service);
+    { session: existingSession }
+  );
 }
 
 /**
@@ -162,9 +185,15 @@ async function getServiceById(id) {
 }
 
 /**
- * Partially updates an existing service and records an AuditLog entry.
+ * Partially updates an existing service and records an AuditLog entry atomically.
  */
-async function updateService({ id, data, currentUser, ipAddress }) {
+async function updateService({
+  id,
+  data,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   const service = await Service.findById(id);
   if (!service) {
     throw new ApiError(404, 'Service not found');
@@ -220,31 +249,42 @@ async function updateService({ id, data, currentUser, ipAddress }) {
     }
   }
 
-  await service.save();
+  return runInTransaction(
+    async (session) => {
+      await service.save({ session });
 
-  await recordAuditLog({
-    actor: currentUser._id,
-    actorType: 'user',
-    action: 'SERVICE_UPDATED',
-    targetModel: 'Service',
-    targetId: service._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      updatedFields: Object.keys(data),
-      name: service.name,
-      environment: service.environment,
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'SERVICE_UPDATED',
+        targetModel: 'Service',
+        targetId: service._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          updatedFields: Object.keys(data),
+          name: service.name,
+          environment: service.environment,
+        },
+        session,
+      });
+
+      return serializeService(service);
     },
-  });
-
-  return serializeService(service);
+    { session: existingSession }
+  );
 }
 
 /**
- * Soft-deactivates an active service (`isActive = false`) and logs the action.
- * Never deletes the record and never reactivates an already inactive service.
+ * Soft-deactivates an active service (`isActive = false`) and logs the action
+ * atomically. Never deletes the record and never reactivates an inactive service.
  */
-async function deactivateService({ id, currentUser, ipAddress }) {
+async function deactivateService({
+  id,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   const service = await Service.findById(id);
   if (!service) {
     throw new ApiError(404, 'Service not found');
@@ -256,24 +296,30 @@ async function deactivateService({ id, currentUser, ipAddress }) {
     throw new ApiError(409, 'Service is already inactive');
   }
 
-  service.isActive = false;
-  await service.save();
+  return runInTransaction(
+    async (session) => {
+      service.isActive = false;
+      await service.save({ session });
 
-  await recordAuditLog({
-    actor: currentUser._id,
-    actorType: 'user',
-    action: 'SERVICE_DEACTIVATED',
-    targetModel: 'Service',
-    targetId: service._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      name: service.name,
-      environment: service.environment,
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'SERVICE_DEACTIVATED',
+        targetModel: 'Service',
+        targetId: service._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          name: service.name,
+          environment: service.environment,
+        },
+        session,
+      });
+
+      return serializeService(service);
     },
-  });
-
-  return serializeService(service);
+    { session: existingSession }
+  );
 }
 
 module.exports = {

@@ -3,6 +3,11 @@ const Service = require('../models/Service');
 const ApiError = require('../utils/ApiError');
 const { serializeDeployment } = require('../utils/deploymentSerializer');
 const { recordAuditLog } = require('./auditService');
+const { runInTransaction } = require('../utils/transaction');
+
+function extractCreatedDoc(result) {
+  return Array.isArray(result) ? result[0] : result;
+}
 
 const ALLOWED_STATUS_TRANSITIONS = Object.freeze({
   pending: ['in_progress', 'failed'],
@@ -40,11 +45,16 @@ function assertServiceOwnership(service, currentUser, actionLabel) {
 }
 
 /**
- * Creates a new Deployment for an active Service.
+ * Creates a new Deployment for an active Service atomically with its audit log.
  * `environment` is derived from `Service.environment`, `initiatedBy` from
  * `req.user._id`, and initial `status` is always forced to `'pending'`.
  */
-async function createDeployment({ data, currentUser, ipAddress }) {
+async function createDeployment({
+  data,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   const service = await requireService(data.service);
 
   if (!service.isActive) {
@@ -53,39 +63,52 @@ async function createDeployment({ data, currentUser, ipAddress }) {
 
   assertServiceOwnership(service, currentUser, 'create a deployment');
 
-  const deployment = await Deployment.create({
-    service: service._id,
-    environment: service.environment,
-    version: data.version,
-    commitSha: data.commitSha,
-    ...(data.branch !== undefined ? { branch: data.branch } : {}),
-    ...(data.releaseNotes !== undefined
-      ? { releaseNotes: data.releaseNotes }
-      : {}),
-    status: 'pending',
-    initiatedBy: currentUser._id,
-    startedAt: null,
-    finishedAt: null,
-  });
+  return runInTransaction(
+    async (session) => {
+      const deployment = extractCreatedDoc(
+        await Deployment.create(
+          [
+            {
+              service: service._id,
+              environment: service.environment,
+              version: data.version,
+              commitSha: data.commitSha,
+              ...(data.branch !== undefined ? { branch: data.branch } : {}),
+              ...(data.releaseNotes !== undefined
+                ? { releaseNotes: data.releaseNotes }
+                : {}),
+              status: 'pending',
+              initiatedBy: currentUser._id,
+              startedAt: null,
+              finishedAt: null,
+            },
+          ],
+          { session }
+        )
+      );
 
-  await recordAuditLog({
-    actor: currentUser._id,
-    actorType: 'user',
-    action: 'DEPLOYMENT_CREATED',
-    targetModel: 'Deployment',
-    targetId: deployment._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      service: String(deployment.service),
-      environment: deployment.environment,
-      version: deployment.version,
-      commitSha: deployment.commitSha,
-      status: deployment.status,
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'DEPLOYMENT_CREATED',
+        targetModel: 'Deployment',
+        targetId: deployment._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          service: String(deployment.service),
+          environment: deployment.environment,
+          version: deployment.version,
+          commitSha: deployment.commitSha,
+          status: deployment.status,
+        },
+        session,
+      });
+
+      return serializeDeployment(deployment);
     },
-  });
-
-  return serializeDeployment(deployment);
+    { session: existingSession }
+  );
 }
 
 /**
@@ -198,10 +221,17 @@ async function getDeploymentById({ id, currentUser }) {
 }
 
 /**
- * Updates deployment status according to allowed lifecycle transitions,
- * setting server-controlled `startedAt` and `finishedAt` timestamps.
+ * Updates deployment status atomically and transactionally according to allowed
+ * lifecycle transitions, setting server-controlled `startedAt` and `finishedAt`
+ * timestamps and rejecting stale concurrent updates with HTTP 409.
  */
-async function updateDeploymentStatus({ id, status: nextStatus, currentUser, ipAddress }) {
+async function updateDeploymentStatus({
+  id,
+  status: nextStatus,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   const deployment = await Deployment.findById(id);
   if (!deployment) {
     throw new ApiError(404, 'Deployment not found');
@@ -233,6 +263,10 @@ async function updateDeploymentStatus({ id, status: nextStatus, currentUser, ipA
     );
   }
 
+  const updateFields = {
+    status: nextStatus,
+  };
+
   if (currentStatus === 'pending' && nextStatus === 'in_progress') {
     if (!targetService) {
       targetService = await requireService(deployment.service);
@@ -243,33 +277,58 @@ async function updateDeploymentStatus({ id, status: nextStatus, currentUser, ipA
         'Cannot start a deployment for an inactive service'
       );
     }
-    deployment.startedAt = new Date();
+    updateFields.startedAt = new Date();
   }
 
   if (nextStatus === 'successful' || nextStatus === 'failed') {
-    deployment.finishedAt = new Date();
+    const finishedAt = new Date();
+    if (deployment.startedAt && finishedAt < deployment.startedAt) {
+      throw new ApiError(400, 'Validation failed', [
+        {
+          field: 'finishedAt',
+          message: 'finishedAt cannot be earlier than startedAt',
+        },
+      ]);
+    }
+    updateFields.finishedAt = finishedAt;
   }
 
-  deployment.status = nextStatus;
-  await deployment.save();
+  return runInTransaction(
+    async (session) => {
+      const updatedDeployment = await Deployment.findOneAndUpdate(
+        { _id: deployment._id, status: currentStatus },
+        { $set: updateFields },
+        { new: true, runValidators: true, session }
+      );
 
-  await recordAuditLog({
-    actor: currentUser._id,
-    actorType: 'user',
-    action: 'DEPLOYMENT_STATUS_CHANGED',
-    targetModel: 'Deployment',
-    targetId: deployment._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      service: String(deployment.service),
-      environment: deployment.environment,
-      previousStatus: currentStatus,
-      newStatus: deployment.status,
+      if (!updatedDeployment) {
+        throw new ApiError(
+          409,
+          'Deployment status was updated by another request. Please refresh and try again.'
+        );
+      }
+
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'DEPLOYMENT_STATUS_CHANGED',
+        targetModel: 'Deployment',
+        targetId: updatedDeployment._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          service: String(updatedDeployment.service),
+          environment: updatedDeployment.environment,
+          previousStatus: currentStatus,
+          newStatus: updatedDeployment.status,
+        },
+        session,
+      });
+
+      return serializeDeployment(updatedDeployment);
     },
-  });
-
-  return serializeDeployment(deployment);
+    { session: existingSession }
+  );
 }
 
 module.exports = {

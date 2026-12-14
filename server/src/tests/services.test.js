@@ -8,6 +8,11 @@ const User = require('../models/User');
 const Service = require('../models/Service');
 const Deployment = require('../models/Deployment');
 const AuditLog = require('../models/AuditLog');
+const {
+  createService,
+  updateService,
+  deactivateService,
+} = require('../services/serviceService');
 
 const TEST_JWT_SECRET = 'phase3-services-test-jwt-secret';
 
@@ -83,6 +88,41 @@ const originalServiceFindById = Service.findById;
 const originalServiceCountDocuments = Service.countDocuments;
 const originalDeploymentExists = Deployment.exists;
 const originalAuditCreate = AuditLog.create;
+const originalMongooseStartSession = mongoose.startSession;
+
+function unwrapCreateDoc(payload) {
+  return Array.isArray(payload) ? payload[0] : payload;
+}
+
+function createMockSession(tracker = null) {
+  const session = {
+    id: `mock-session-${Math.random().toString(36).slice(2, 8)}`,
+    startCalls: 0,
+    commitCalls: 0,
+    abortCalls: 0,
+    endCalls: 0,
+    startTransaction() {
+      this.startCalls += 1;
+      if (tracker) tracker.startCalls += 1;
+    },
+    async commitTransaction() {
+      this.commitCalls += 1;
+      if (tracker) tracker.commitCalls += 1;
+    },
+    async abortTransaction() {
+      this.abortCalls += 1;
+      if (tracker) tracker.abortCalls += 1;
+    },
+    async endSession() {
+      this.endCalls += 1;
+      if (tracker) tracker.endCalls += 1;
+    },
+  };
+  if (tracker) {
+    tracker.sessions.push(session);
+  }
+  return session;
+}
 
 function restoreModelMethods() {
   User.findById = async (id) => usersById.get(String(id)) || null;
@@ -93,12 +133,14 @@ function restoreModelMethods() {
   Service.countDocuments = originalServiceCountDocuments;
   Deployment.exists = originalDeploymentExists;
   AuditLog.create = originalAuditCreate;
+  mongoose.startSession = async () => createMockSession();
 }
 
 describe('Phase 3 Services API (offline HTTP tests)', () => {
   before(async () => {
     originalJwtSecret = process.env.JWT_SECRET;
     process.env.JWT_SECRET = TEST_JWT_SECRET;
+    mongoose.startSession = async () => createMockSession();
 
     await new Promise((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -118,6 +160,7 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     Service.countDocuments = originalServiceCountDocuments;
     Deployment.exists = originalDeploymentExists;
     AuditLog.create = originalAuditCreate;
+    mongoose.startSession = originalMongooseStartSession;
 
     if (originalJwtSecret === undefined) {
       delete process.env.JWT_SECRET;
@@ -143,17 +186,32 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     const token = signToken(usersById.get(String(adminId)));
     const createdId = new mongoose.Types.ObjectId();
     const auditCalls = [];
+    const seenSessions = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
 
+    mongoose.startSession = async () => createMockSession(tracker);
     Service.findOne = async () => null;
-    Service.create = async (payload) =>
-      new Service({
+    Service.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      const created = new Service({
         _id: createdId,
-        ...payload,
+        ...docPayload,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+      return Array.isArray(payload) ? [created] : created;
+    };
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -189,6 +247,14 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     assert.equal(auditCalls[0].targetModel, 'Service');
     assert.equal(String(auditCalls[0].targetId), String(createdId));
     assert.equal(auditCalls[0].status, 'success');
+
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
   });
 
   it('Developer creates a service with owner automatically set to themselves and ignores client-supplied owner', async () => {
@@ -198,16 +264,18 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
 
     Service.findOne = async () => null;
     Service.create = async (payload) => {
-      persistedOwner = payload.owner;
-      return new Service({
+      const docPayload = unwrapCreateDoc(payload);
+      persistedOwner = docPayload.owner;
+      const created = new Service({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...docPayload,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
+      return Array.isArray(payload) ? [created] : created;
     };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+      auditCalls.push(unwrapCreateDoc(entry));
       return entry;
     };
 
@@ -327,6 +395,16 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     const token = signToken(usersById.get(String(devOneId)));
     const svcId = new mongoose.Types.ObjectId();
     const auditCalls = [];
+    const seenSessions = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+
+    mongoose.startSession = async () => createMockSession(tracker);
 
     const doc = new Service({
       _id: svcId,
@@ -336,11 +414,16 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
       owner: devOneId,
       isActive: true,
     });
-    doc.save = async () => doc;
+    doc.save = async (opts) => {
+      seenSessions.push(opts?.session);
+      return doc;
+    };
 
     Service.findById = async () => doc;
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -361,6 +444,13 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     assert.equal(auditCalls.length, 1);
     assert.equal(auditCalls[0].action, 'SERVICE_UPDATED');
     assert.deepEqual(auditCalls[0].metadata.updatedFields, ['description']);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
   });
 
   it('Developer cannot update another Developer service or modify owner', async () => {
@@ -414,7 +504,7 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
 
     Service.findById = async () => doc;
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+      auditCalls.push(unwrapCreateDoc(entry));
       return entry;
     };
 
@@ -584,6 +674,16 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     const devToken = signToken(usersById.get(String(devOneId)));
     const svcId = new mongoose.Types.ObjectId();
     const auditCalls = [];
+    const seenSessions = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+
+    mongoose.startSession = async () => createMockSession(tracker);
 
     const doc = new Service({
       _id: svcId,
@@ -592,11 +692,16 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
       owner: devOneId,
       isActive: true,
     });
-    doc.save = async () => doc;
+    doc.save = async (opts) => {
+      seenSessions.push(opts?.session);
+      return doc;
+    };
 
     Service.findById = async () => doc;
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -615,6 +720,13 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     assert.equal(auditCalls.length, 1);
     assert.equal(auditCalls[0].action, 'SERVICE_DEACTIVATED');
     assert.equal(auditCalls[0].targetModel, 'Service');
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
 
     const secondRes = await fetch(
       `${baseUrl}/api/services/${svcId}/deactivate`,
@@ -630,11 +742,14 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     const adminToken = signToken(usersById.get(String(adminId)));
 
     Service.findOne = async () => null;
-    Service.create = async (payload) =>
-      new Service({
+    Service.create = async (payload) => {
+      const docPayload = unwrapCreateDoc(payload);
+      const created = new Service({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...docPayload,
       });
+      return Array.isArray(payload) ? [created] : created;
+    };
     AuditLog.create = async () => {
       throw new Error('Audit write failed');
     };
@@ -661,16 +776,18 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
 
     Service.findOne = async () => null;
     Service.create = async (payload) => {
-      persistedOwner = payload.owner;
-      return new Service({
+      const docPayload = unwrapCreateDoc(payload);
+      persistedOwner = docPayload.owner;
+      const created = new Service({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...docPayload,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
+      return Array.isArray(payload) ? [created] : created;
     };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+      auditCalls.push(unwrapCreateDoc(entry));
       return entry;
     };
 
@@ -954,5 +1071,443 @@ describe('Phase 3 Services API (offline HTTP tests)', () => {
     assert.equal(doc.isActive, true);
     assert.equal(saved, false);
     assert.equal(auditCalls.length, 0);
+  });
+
+  it('aborts createService on audit failure, rolls back persisted state, returns 500, and allows retry', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    // In-memory staged vs. committed simulation for transactional rollback verification.
+    const committedServices = new Map();
+    let stagedServices = [];
+    const committedAudits = [];
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        for (const svc of stagedServices) {
+          committedServices.set(`${svc.name}:${svc.environment}`, svc);
+        }
+        stagedServices = [];
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedServices = [];
+        await origAbort();
+      };
+      return session;
+    };
+
+    Service.findOne = async ({ name, environment }) =>
+      committedServices.get(`${name}:${environment}`) || null;
+    Service.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      const created = new Service({
+        _id: new mongoose.Types.ObjectId(),
+        ...docPayload,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      stagedServices.push(created);
+      return Array.isArray(payload) ? [created] : created;
+    };
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Sensitive internal SERVICE_CREATED DB error');
+    };
+
+    const failRes = await fetch(`${baseUrl}/api/services`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'rollback-billing-api',
+        description: 'Transactional create rollback test',
+        environment: 'production',
+        owner: String(devOneId),
+      }),
+    });
+    const failBody = await failRes.json();
+
+    assert.equal(failRes.status, 500);
+    assert.equal(failBody.success, false);
+    assert.equal(failBody.message, 'Internal server error');
+    assert.equal(
+      JSON.stringify(failBody).includes('Sensitive internal SERVICE_CREATED DB error'),
+      false
+    );
+    assert.equal(committedServices.size, 0);
+    assert.equal(stagedServices.length, 0);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
+    // Retry with identical name + environment succeeds instead of failing with 409.
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      committedAudits.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const retryRes = await fetch(`${baseUrl}/api/services`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'rollback-billing-api',
+        description: 'Transactional create rollback test',
+        environment: 'production',
+        owner: String(devOneId),
+      }),
+    });
+    const retryBody = await retryRes.json();
+
+    assert.equal(retryRes.status, 201);
+    assert.equal(retryBody.data.name, 'rollback-billing-api');
+    assert.equal(committedServices.size, 1);
+    assert.equal(committedAudits.length, 1);
+    assert.equal(committedAudits[0].entry.action, 'SERVICE_CREATED');
+    assert.equal(committedAudits[0].session, tracker.sessions[1]);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('aborts updateService on audit failure, preserves original fields/ownership, and returns sanitized 500', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const svcId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    // In-memory staged vs. committed simulation for transactional rollback verification.
+    let committedDoc = new Service({
+      _id: svcId,
+      name: 'core-orders-api',
+      description: 'Original committed description',
+      environment: 'staging',
+      owner: devOneId,
+      isActive: true,
+    });
+    let stagedDoc = null;
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        if (stagedDoc) {
+          committedDoc = stagedDoc;
+          stagedDoc = null;
+        }
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedDoc = null;
+        await origAbort();
+      };
+      return session;
+    };
+
+    Service.findOne = async () => null;
+    Service.findById = async () => {
+      const workingCopy = new Service(committedDoc.toObject());
+      workingCopy.save = async (opts) => {
+        seenSessions.push(opts?.session);
+        stagedDoc = new Service(workingCopy.toObject());
+        return workingCopy;
+      };
+      return workingCopy;
+    };
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Sensitive internal SERVICE_UPDATED DB error');
+    };
+
+    const failRes = await fetch(`${baseUrl}/api/services/${svcId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: 'renamed-orders-api',
+        description: 'Unsaved failed update',
+        owner: String(devTwoId),
+      }),
+    });
+    const failBody = await failRes.json();
+
+    assert.equal(failRes.status, 500);
+    assert.equal(failBody.success, false);
+    assert.equal(failBody.message, 'Internal server error');
+    assert.equal(
+      JSON.stringify(failBody).includes('Sensitive internal SERVICE_UPDATED DB error'),
+      false
+    );
+    assert.equal(committedDoc.name, 'core-orders-api');
+    assert.equal(committedDoc.description, 'Original committed description');
+    assert.equal(String(committedDoc.owner), String(devOneId));
+    assert.equal(stagedDoc, null);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
+    // Subsequent update commits cleanly once audit logging succeeds.
+    const auditCalls = [];
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const okRes = await fetch(`${baseUrl}/api/services/${svcId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        description: 'Committed description',
+        owner: String(devTwoId),
+      }),
+    });
+    const okBody = await okRes.json();
+
+    assert.equal(okRes.status, 200);
+    assert.equal(okBody.data.description, 'Committed description');
+    assert.equal(committedDoc.description, 'Committed description');
+    assert.equal(String(committedDoc.owner), String(devTwoId));
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].entry.action, 'SERVICE_UPDATED');
+    assert.equal(auditCalls[0].session, tracker.sessions[1]);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('aborts deactivateService on audit failure, leaves Service active, returns sanitized 500, and allows retry', async () => {
+    const devOneToken = signToken(usersById.get(String(devOneId)));
+    const svcId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    // In-memory staged vs. committed simulation for transactional rollback verification.
+    let committedDoc = new Service({
+      _id: svcId,
+      name: 'deactivate-rollback-svc',
+      environment: 'production',
+      owner: devOneId,
+      isActive: true,
+    });
+    let stagedDoc = null;
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        if (stagedDoc) {
+          committedDoc = stagedDoc;
+          stagedDoc = null;
+        }
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedDoc = null;
+        await origAbort();
+      };
+      return session;
+    };
+
+    Service.findById = async () => {
+      const workingCopy = new Service(committedDoc.toObject());
+      workingCopy.save = async (opts) => {
+        seenSessions.push(opts?.session);
+        stagedDoc = new Service(workingCopy.toObject());
+        return workingCopy;
+      };
+      return workingCopy;
+    };
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Sensitive internal SERVICE_DEACTIVATED DB error');
+    };
+
+    const failRes = await fetch(`${baseUrl}/api/services/${svcId}/deactivate`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${devOneToken}` },
+    });
+    const failBody = await failRes.json();
+
+    assert.equal(failRes.status, 500);
+    assert.equal(failBody.success, false);
+    assert.equal(failBody.message, 'Internal server error');
+    assert.equal(
+      JSON.stringify(failBody).includes('Sensitive internal SERVICE_DEACTIVATED DB error'),
+      false
+    );
+    assert.equal(committedDoc.isActive, true);
+    assert.equal(stagedDoc, null);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
+    // Retry deactivation succeeds cleanly instead of failing with 409.
+    const auditCalls = [];
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const retryRes = await fetch(`${baseUrl}/api/services/${svcId}/deactivate`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${devOneToken}` },
+    });
+    const retryBody = await retryRes.json();
+
+    assert.equal(retryRes.status, 200);
+    assert.equal(retryBody.data.isActive, false);
+    assert.equal(committedDoc.isActive, false);
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].entry.action, 'SERVICE_DEACTIVATED');
+    assert.equal(auditCalls[0].session, tracker.sessions[1]);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('reuses caller transaction session across createService, updateService, and deactivateService without nested transactions', async () => {
+    const svcId = new mongoose.Types.ObjectId();
+    const outerTracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const outerSession = createMockSession(outerTracker);
+    let startSessionCalled = false;
+
+    mongoose.startSession = async () => {
+      startSessionCalled = true;
+      return createMockSession();
+    };
+
+    const serviceDoc = new Service({
+      _id: svcId,
+      name: 'outer-session-svc',
+      description: 'Initial',
+      environment: 'staging',
+      owner: adminId,
+      isActive: true,
+    });
+
+    const createSessions = [];
+    Service.findOne = async () => null;
+    Service.create = async (payload, opts) => {
+      createSessions.push(opts?.session);
+      return [serviceDoc];
+    };
+    AuditLog.create = async (entry, opts) => {
+      createSessions.push(opts?.session);
+      return entry;
+    };
+
+    const created = await createService({
+      data: { name: 'outer-session-svc', environment: 'staging' },
+      currentUser: usersById.get(String(adminId)),
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+    assert.equal(created.name, 'outer-session-svc');
+    assert.equal(createSessions.length, 2);
+    assert.ok(createSessions.every((s) => s === outerSession));
+
+    const updateSessions = [];
+    serviceDoc.save = async (opts) => {
+      updateSessions.push(opts?.session);
+      return serviceDoc;
+    };
+    Service.findById = async () => serviceDoc;
+    AuditLog.create = async (entry, opts) => {
+      updateSessions.push(opts?.session);
+      return entry;
+    };
+
+    const updated = await updateService({
+      id: String(svcId),
+      data: { description: 'Updated with outer session' },
+      currentUser: usersById.get(String(adminId)),
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+    assert.equal(updated.description, 'Updated with outer session');
+    assert.equal(updateSessions.length, 2);
+    assert.ok(updateSessions.every((s) => s === outerSession));
+
+    const deactivateSessions = [];
+    serviceDoc.save = async (opts) => {
+      deactivateSessions.push(opts?.session);
+      return serviceDoc;
+    };
+    AuditLog.create = async (entry, opts) => {
+      deactivateSessions.push(opts?.session);
+      return entry;
+    };
+
+    const deactivated = await deactivateService({
+      id: String(svcId),
+      currentUser: usersById.get(String(adminId)),
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+    assert.equal(deactivated.isActive, false);
+    assert.equal(deactivateSessions.length, 2);
+    assert.ok(deactivateSessions.every((s) => s === outerSession));
+
+    assert.equal(startSessionCalled, false);
+    assert.equal(outerTracker.startCalls, 0);
+    assert.equal(outerTracker.commitCalls, 0);
+    assert.equal(outerTracker.abortCalls, 0);
+    assert.equal(outerTracker.endCalls, 0);
   });
 });

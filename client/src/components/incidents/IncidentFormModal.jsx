@@ -364,7 +364,7 @@ function IncidentFormModal({
 
     // Send only fields accepted by POST /api/incidents (.strict()).
     // status, reportedBy, startedAt, and timestamps are server-controlled.
-    // assignedTo is omitted because no user directory API exists to list active developers.
+    // Initial creation leaves assignedTo unset; post-creation assignment is handled on IncidentDetailPage.
     const payload = {
       title: values.title.trim(),
       description: values.description.trim(),

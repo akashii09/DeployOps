@@ -8,6 +8,7 @@ const mongoose = require('mongoose');
 const app = require('../server');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const { loginUser } = require('../services/authService');
 const {
   createAuthRateLimiter,
   createApiRateLimiter,
@@ -24,12 +25,48 @@ const originalFindOne = User.findOne;
 const originalCreate = User.create;
 const originalFindById = User.findById;
 const originalAuditCreate = AuditLog.create;
+const originalMongooseStartSession = mongoose.startSession;
+
+function unwrapCreateDoc(payload) {
+  return Array.isArray(payload) ? payload[0] : payload;
+}
+
+function createMockSession(tracker = null) {
+  const session = {
+    id: `mock-session-${Math.random().toString(36).slice(2, 8)}`,
+    startCalls: 0,
+    commitCalls: 0,
+    abortCalls: 0,
+    endCalls: 0,
+    startTransaction() {
+      this.startCalls += 1;
+      if (tracker) tracker.startCalls += 1;
+    },
+    async commitTransaction() {
+      this.commitCalls += 1;
+      if (tracker) tracker.commitCalls += 1;
+    },
+    async abortTransaction() {
+      this.abortCalls += 1;
+      if (tracker) tracker.abortCalls += 1;
+    },
+    async endSession() {
+      this.endCalls += 1;
+      if (tracker) tracker.endCalls += 1;
+    },
+  };
+  if (tracker) {
+    tracker.sessions.push(session);
+  }
+  return session;
+}
 
 function restoreUserModelMethods() {
   User.findOne = originalFindOne;
   User.create = originalCreate;
   User.findById = originalFindById;
   AuditLog.create = async (entry) => entry;
+  mongoose.startSession = async () => createMockSession();
 }
 
 describe('Phase 2 Authentication API (offline HTTP tests)', () => {
@@ -54,6 +91,7 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
     User.create = originalCreate;
     User.findById = originalFindById;
     AuditLog.create = originalAuditCreate;
+    mongoose.startSession = originalMongooseStartSession;
     if (originalJwtSecret === undefined) {
       delete process.env.JWT_SECRET;
     } else {
@@ -77,23 +115,37 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
   it('POST /api/auth/register creates a viewer account, hashes password, normalizes email, omits passwordHash, and logs USER_REGISTERED', async () => {
     let createdPayload = null;
     const auditCalls = [];
+    const seenSessions = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
 
+    mongoose.startSession = async () => createMockSession(tracker);
     User.findOne = async () => null;
-    User.create = async (payload) => {
-      createdPayload = payload;
-      return new User({
+    User.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      createdPayload = docPayload;
+      seenSessions.push(opts?.session);
+      const createdUser = new User({
         _id: new mongoose.Types.ObjectId(),
-        name: payload.name,
-        email: payload.email,
-        passwordHash: payload.passwordHash,
-        role: payload.role,
+        name: docPayload.name,
+        email: docPayload.email,
+        passwordHash: docPayload.passwordHash,
+        role: docPayload.role,
         isActive: true,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
+      return Array.isArray(payload) ? [createdUser] : createdUser;
     };
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -136,6 +188,14 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
     assert.equal('password' in auditCalls[0].metadata, false);
     assert.equal('passwordHash' in auditCalls[0].metadata, false);
 
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
     // Rate-limit headers are attached to auth endpoints.
     assert.ok(res.headers.get('ratelimit-policy'));
   });
@@ -146,15 +206,17 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
 
       User.findOne = async () => null;
       User.create = async (payload) => {
-        createdRole = payload.role;
-        return new User({
+        const docPayload = unwrapCreateDoc(payload);
+        createdRole = docPayload.role;
+        const createdUser = new User({
           _id: new mongoose.Types.ObjectId(),
-          name: payload.name,
-          email: payload.email,
-          passwordHash: payload.passwordHash,
-          role: payload.role,
+          name: docPayload.name,
+          email: docPayload.email,
+          passwordHash: docPayload.passwordHash,
+          role: docPayload.role,
           isActive: true,
         });
+        return Array.isArray(payload) ? [createdUser] : createdUser;
       };
 
       const res = await fetch(`${baseUrl}/api/auth/register`, {
@@ -215,12 +277,176 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
     assert.match(data.message, /already exists/i);
   });
 
+  it('POST /api/auth/register aborts transaction and rolls back User creation when AuditLog.create fails', async () => {
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+    const committedUsers = new Map();
+    let stagedUsers = [];
+    const committedAudits = [];
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        for (const u of stagedUsers) {
+          committedUsers.set(u.email, u);
+        }
+        stagedUsers = [];
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedUsers = [];
+        await origAbort();
+      };
+      return session;
+    };
+
+    User.findOne = async ({ email }) => committedUsers.get(email) || null;
+    User.create = async (payload, opts) => {
+      const docPayload = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      const createdUser = new User({
+        _id: new mongoose.Types.ObjectId(),
+        name: docPayload.name,
+        email: docPayload.email,
+        passwordHash: docPayload.passwordHash,
+        role: docPayload.role,
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      stagedUsers.push(createdUser);
+      return Array.isArray(payload) ? [createdUser] : createdUser;
+    };
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Registration audit database failure');
+    };
+
+    const failRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Rollback User',
+        email: 'rollback-user@example.com',
+        password: 'StrongPassword123',
+      }),
+    });
+    const failData = await failRes.json();
+
+    assert.equal(failRes.status, 500);
+    assert.equal(failData.success, false);
+    assert.equal(failData.message, 'Internal server error');
+    assert.equal(
+      JSON.stringify(failData).includes('Registration audit database failure'),
+      false
+    );
+    assert.equal(committedUsers.size, 0);
+    assert.equal(stagedUsers.length, 0);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+
+    // Subsequent retry succeeds cleanly because the aborted registration was not persisted.
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      committedAudits.push({ entry: normalized, session: opts?.session });
+      return entry;
+    };
+
+    const retryRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Rollback User',
+        email: 'rollback-user@example.com',
+        password: 'StrongPassword123',
+      }),
+    });
+    const retryData = await retryRes.json();
+
+    assert.equal(retryRes.status, 201);
+    assert.equal(retryData.user.email, 'rollback-user@example.com');
+    assert.equal(committedUsers.size, 1);
+    assert.equal(committedAudits.length, 1);
+    assert.equal(committedAudits[0].entry.action, 'USER_REGISTERED');
+    assert.equal(committedAudits[0].session, tracker.sessions[1]);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 2);
+  });
+
+  it('POST /api/auth/register aborts transaction and returns 409 on duplicate-key error inside transaction', async () => {
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    let auditCalled = false;
+
+    mongoose.startSession = async () => createMockSession(tracker);
+    User.findOne = async () => null;
+    User.create = async () => {
+      const dupErr = new Error('E11000 duplicate key error');
+      dupErr.code = 11000;
+      dupErr.keyPattern = { email: 1 };
+      throw dupErr;
+    };
+    AuditLog.create = async () => {
+      auditCalled = true;
+      return [];
+    };
+
+    const res = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Concurrent User',
+        email: 'concurrent@example.com',
+        password: 'StrongPassword123',
+      }),
+    });
+    const data = await res.json();
+
+    assert.equal(res.status, 409);
+    assert.equal(data.success, false);
+    assert.match(data.message, /email already exists/i);
+    assert.equal(auditCalled, false);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+  });
+
   it('POST /api/auth/login selects +passwordHash, verifies bcrypt, signs HS256 JWT (30m), omits passwordHash, and logs LOGIN_SUCCESS', async () => {
     const passwordHash = await bcrypt.hash('ValidPass123!', 10);
     const userId = new mongoose.Types.ObjectId();
     let selectedField = null;
     let savedLogin = false;
     const auditCalls = [];
+    const seenSessions = [];
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+
+    mongoose.startSession = async () => createMockSession(tracker);
 
     const mockUser = new User({
       _id: userId,
@@ -230,8 +456,9 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
       role: 'developer',
       isActive: true,
     });
-    mockUser.save = async () => {
+    mockUser.save = async (opts) => {
       savedLogin = true;
+      seenSessions.push(opts?.session);
       return mockUser;
     };
 
@@ -241,8 +468,10 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
         return mockUser;
       },
     });
-    AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
+    AuditLog.create = async (entry, opts) => {
+      const normalized = unwrapCreateDoc(entry);
+      seenSessions.push(opts?.session);
+      auditCalls.push(normalized);
       return entry;
     };
 
@@ -260,6 +489,7 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
     assert.equal(data.success, true);
     assert.equal(selectedField, '+passwordHash');
     assert.equal(savedLogin, true);
+    assert.ok(mockUser.lastLoginAt instanceof Date);
     assert.ok(data.token);
     assert.equal(data.user.email, 'dev@example.com');
     assert.equal(data.user.role, 'developer');
@@ -287,6 +517,158 @@ describe('Phase 2 Authentication API (offline HTTP tests)', () => {
     assert.equal('token' in auditCalls[0].metadata, false);
     assert.equal('password' in auditCalls[0].metadata, false);
     assert.equal('passwordHash' in auditCalls[0].metadata, false);
+
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 1);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('POST /api/auth/login aborts transaction, rolls back lastLoginAt, and returns no JWT when LOGIN_SUCCESS audit write fails', async () => {
+    const passwordHash = await bcrypt.hash('ValidPass123!', 10);
+    const userId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    // In-memory staged vs. committed simulation for transactional rollback verification.
+    let committedLastLoginAt = null;
+    let stagedLastLoginAt = null;
+
+    mongoose.startSession = async () => {
+      const session = createMockSession(tracker);
+      const origCommit = session.commitTransaction.bind(session);
+      const origAbort = session.abortTransaction.bind(session);
+      session.commitTransaction = async () => {
+        if (stagedLastLoginAt !== null) {
+          committedLastLoginAt = stagedLastLoginAt;
+          stagedLastLoginAt = null;
+        }
+        await origCommit();
+      };
+      session.abortTransaction = async () => {
+        stagedLastLoginAt = null;
+        await origAbort();
+      };
+      return session;
+    };
+
+    const mockUser = new User({
+      _id: userId,
+      name: 'Dev Rollback',
+      email: 'dev-rollback@example.com',
+      passwordHash,
+      role: 'developer',
+      isActive: true,
+      lastLoginAt: committedLastLoginAt,
+    });
+    mockUser.save = async (opts) => {
+      seenSessions.push(opts?.session);
+      stagedLastLoginAt = mockUser.lastLoginAt;
+      return mockUser;
+    };
+
+    User.findOne = () => ({
+      select: async () => mockUser,
+    });
+    AuditLog.create = async (_entry, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Sensitive internal LOGIN_SUCCESS DB error');
+    };
+
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'dev-rollback@example.com',
+        password: 'ValidPass123!',
+      }),
+    });
+    const data = await res.json();
+
+    assert.equal(res.status, 500);
+    assert.equal(data.success, false);
+    assert.equal(data.message, 'Internal server error');
+    assert.equal('token' in data, false);
+    assert.equal(
+      JSON.stringify(data).includes('Sensitive internal LOGIN_SUCCESS DB error'),
+      false
+    );
+    assert.equal(committedLastLoginAt, null);
+    assert.equal(stagedLastLoginAt, null);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions[0]);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('loginUser reuses caller transaction session without starting nested transactions', async () => {
+    const passwordHash = await bcrypt.hash('ValidPass123!', 10);
+    const userId = new mongoose.Types.ObjectId();
+    const outerTracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const outerSession = createMockSession(outerTracker);
+    let startSessionCalled = false;
+    const seenSessions = [];
+
+    mongoose.startSession = async () => {
+      startSessionCalled = true;
+      return createMockSession();
+    };
+
+    const mockUser = new User({
+      _id: userId,
+      name: 'Outer Session User',
+      email: 'outer-session@example.com',
+      passwordHash,
+      role: 'viewer',
+      isActive: true,
+    });
+    mockUser.save = async (opts) => {
+      seenSessions.push(opts?.session);
+      return mockUser;
+    };
+
+    User.findOne = () => ({
+      select: async () => mockUser,
+    });
+    AuditLog.create = async (entry, opts) => {
+      seenSessions.push(opts?.session);
+      return entry;
+    };
+
+    const result = await loginUser({
+      email: 'outer-session@example.com',
+      password: 'ValidPass123!',
+      ipAddress: '127.0.0.1',
+      session: outerSession,
+    });
+
+    assert.ok(result.token);
+    assert.equal(result.user.email, 'outer-session@example.com');
+    assert.equal(startSessionCalled, false);
+    assert.equal(outerTracker.startCalls, 0);
+    assert.equal(outerTracker.commitCalls, 0);
+    assert.equal(outerTracker.abortCalls, 0);
+    assert.equal(outerTracker.endCalls, 0);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === outerSession));
   });
 
   it('POST /api/auth/login returns uniform 401 and logs LOGIN_FAILED for unknown and known users', async () => {

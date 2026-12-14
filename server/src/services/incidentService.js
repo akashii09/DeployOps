@@ -339,9 +339,16 @@ async function getIncidentById({ id, currentUser }) {
 
 /**
  * Updates editable incident fields (`title`, `description`, `severity`, `assignedTo`)
- * and emits timeline + audit entries for severity and assignment changes.
+ * atomically via conditional `findOneAndUpdate` matching only supplied fields'
+ * previously-read values, and emits timeline + audit entries inside a transaction.
  */
-async function updateIncident({ id, data, currentUser, ipAddress }) {
+async function updateIncident({
+  id,
+  data,
+  currentUser,
+  ipAddress,
+  session: existingSession = null,
+}) {
   const incident = await requireIncident(id);
   const service = await requireService(incident.service);
 
@@ -352,9 +359,12 @@ async function updateIncident({ id, data, currentUser, ipAddress }) {
     ? String(incident.assignedTo)
     : null;
 
+  const filter = { _id: incident._id };
+  const updateFields = {};
+
   if (data.assignedTo !== undefined) {
     if (data.assignedTo === null) {
-      incident.assignedTo = null;
+      updateFields.assignedTo = null;
     } else {
       const assignee = await resolveEligibleAssignee(data.assignedTo);
 
@@ -369,90 +379,116 @@ async function updateIncident({ id, data, currentUser, ipAddress }) {
         );
       }
 
-      incident.assignedTo = assignee._id;
+      updateFields.assignedTo = assignee._id;
+    }
+
+    if (previousAssignedTo) {
+      filter.assignedTo = incident.assignedTo;
+    } else {
+      filter.$or = [{ assignedTo: null }, { assignedTo: { $exists: false } }];
     }
   }
 
   if (data.title !== undefined) {
-    incident.title = data.title;
+    filter.title = incident.title;
+    updateFields.title = data.title;
   }
   if (data.description !== undefined) {
-    incident.description = data.description;
+    filter.description = incident.description;
+    updateFields.description = data.description;
   }
   if (data.severity !== undefined) {
-    incident.severity = data.severity;
+    filter.severity = previousSeverity;
+    updateFields.severity = data.severity;
   }
 
-  const nextAssignedTo = incident.assignedTo
-    ? String(incident.assignedTo)
-    : null;
-
-  return runInTransaction(async (session) => {
-    await incident.save({ session });
-
-    if (data.severity !== undefined && incident.severity !== previousSeverity) {
-      await IncidentTimeline.create(
-        [
-          {
-            incident: incident._id,
-            eventType: 'severity_change',
-            message: `Severity changed from '${previousSeverity}' to '${incident.severity}'`,
-            author: currentUser._id,
-            metadata: {
-              previousSeverity,
-              newSeverity: incident.severity,
-            },
-          },
-        ],
-        { session }
+  return runInTransaction(
+    async (session) => {
+      const updatedIncident = await Incident.findOneAndUpdate(
+        filter,
+        { $set: updateFields },
+        { new: true, runValidators: true, session }
       );
-    }
 
-    if (
-      data.assignedTo !== undefined &&
-      nextAssignedTo !== previousAssignedTo
-    ) {
-      await IncidentTimeline.create(
-        [
-          {
-            incident: incident._id,
-            eventType: 'assignment',
-            message: nextAssignedTo
-              ? `Incident assigned to developer ${nextAssignedTo}`
-              : 'Incident unassigned',
-            author: currentUser._id,
-            metadata: {
-              previousAssignedTo,
-              newAssignedTo: nextAssignedTo,
+      if (!updatedIncident) {
+        throw new ApiError(
+          409,
+          'Incident was updated by another request. Please refresh and try again.'
+        );
+      }
+
+      const nextAssignedTo = updatedIncident.assignedTo
+        ? String(updatedIncident.assignedTo)
+        : null;
+
+      if (
+        data.severity !== undefined &&
+        updatedIncident.severity !== previousSeverity
+      ) {
+        await IncidentTimeline.create(
+          [
+            {
+              incident: updatedIncident._id,
+              eventType: 'severity_change',
+              message: `Severity changed from '${previousSeverity}' to '${updatedIncident.severity}'`,
+              author: currentUser._id,
+              metadata: {
+                previousSeverity,
+                newSeverity: updatedIncident.severity,
+              },
             },
-          },
-        ],
-        { session }
-      );
-    }
+          ],
+          { session }
+        );
+      }
 
-    await recordAuditLog({
-      actor: currentUser._id,
-      actorType: 'user',
-      action: 'INCIDENT_UPDATED',
-      targetModel: 'Incident',
-      targetId: incident._id,
-      status: 'success',
-      ipAddress,
-      metadata: {
-        updatedFields: Object.keys(data),
-        ...(data.severity !== undefined
-          ? { previousSeverity, newSeverity: incident.severity }
-          : {}),
-        ...(data.assignedTo !== undefined
-          ? { previousAssignedTo, newAssignedTo: nextAssignedTo }
-          : {}),
-      },
-      session,
-    });
+      if (
+        data.assignedTo !== undefined &&
+        nextAssignedTo !== previousAssignedTo
+      ) {
+        await IncidentTimeline.create(
+          [
+            {
+              incident: updatedIncident._id,
+              eventType: 'assignment',
+              message: nextAssignedTo
+                ? `Incident assigned to developer ${nextAssignedTo}`
+                : 'Incident unassigned',
+              author: currentUser._id,
+              metadata: {
+                previousAssignedTo,
+                newAssignedTo: nextAssignedTo,
+              },
+            },
+          ],
+          { session }
+        );
+      }
 
-    return serializeIncident(incident);
-  });
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'INCIDENT_UPDATED',
+        targetModel: 'Incident',
+        targetId: updatedIncident._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          updatedFields: Object.keys(data),
+          ...(data.severity !== undefined
+            ? { previousSeverity, newSeverity: updatedIncident.severity }
+            : {}),
+          ...(data.assignedTo !== undefined
+            ? { previousAssignedTo, newAssignedTo: nextAssignedTo }
+            : {}),
+        },
+        session,
+      });
+
+      return serializeIncident(updatedIncident);
+    },
+    { session: existingSession }
+  );
 }
 
 /**
@@ -633,14 +669,16 @@ async function addIncidentComment({ id, message, currentUser, ipAddress }) {
 }
 
 /**
- * Links (or replaces) a Deployment on an Incident after confirming both belong
- * to the same Service, then writes timeline and audit entries.
+ * Links (or replaces) a Deployment on an Incident atomically via conditional
+ * `findOneAndUpdate` after confirming both belong to the same Service, then
+ * writes timeline and audit entries inside a transaction.
  */
 async function linkDeploymentToIncident({
   id,
   deploymentId,
   currentUser,
   ipAddress,
+  session: existingSession = null,
 }) {
   const incident = await requireIncident(id);
   const service = await requireService(incident.service);
@@ -660,46 +698,66 @@ async function linkDeploymentToIncident({
     ? String(incident.deployment)
     : null;
 
-  return runInTransaction(async (session) => {
-    incident.deployment = deployment._id;
-    await incident.save({ session });
+  const filter = previousDeploymentId
+    ? { _id: incident._id, deployment: incident.deployment }
+    : {
+        _id: incident._id,
+        $or: [{ deployment: null }, { deployment: { $exists: false } }],
+      };
 
-    await IncidentTimeline.create(
-      [
-        {
-          incident: incident._id,
-          eventType: 'deployment_linked',
-          message: previousDeploymentId
-            ? `Replaced linked deployment (${previousDeploymentId}) with deployment ${deployment._id}`
-            : `Linked deployment ${deployment._id}`,
-          author: currentUser._id,
-          metadata: {
-            previousDeploymentId,
-            deploymentId: String(deployment._id),
-            version: deployment.version,
+  return runInTransaction(
+    async (session) => {
+      const updatedIncident = await Incident.findOneAndUpdate(
+        filter,
+        { $set: { deployment: deployment._id } },
+        { new: true, runValidators: true, session }
+      );
+
+      if (!updatedIncident) {
+        throw new ApiError(
+          409,
+          'Incident linked deployment was updated by another request. Please refresh and try again.'
+        );
+      }
+
+      await IncidentTimeline.create(
+        [
+          {
+            incident: updatedIncident._id,
+            eventType: 'deployment_linked',
+            message: previousDeploymentId
+              ? `Replaced linked deployment (${previousDeploymentId}) with deployment ${deployment._id}`
+              : `Linked deployment ${deployment._id}`,
+            author: currentUser._id,
+            metadata: {
+              previousDeploymentId,
+              deploymentId: String(deployment._id),
+              version: deployment.version,
+            },
           },
+        ],
+        { session }
+      );
+
+      await recordAuditLog({
+        actor: currentUser._id,
+        actorType: 'user',
+        action: 'INCIDENT_DEPLOYMENT_LINKED',
+        targetModel: 'Incident',
+        targetId: updatedIncident._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          previousDeploymentId,
+          deploymentId: String(deployment._id),
         },
-      ],
-      { session }
-    );
+        session,
+      });
 
-    await recordAuditLog({
-      actor: currentUser._id,
-      actorType: 'user',
-      action: 'INCIDENT_DEPLOYMENT_LINKED',
-      targetModel: 'Incident',
-      targetId: incident._id,
-      status: 'success',
-      ipAddress,
-      metadata: {
-        previousDeploymentId,
-        deploymentId: String(deployment._id),
-      },
-      session,
-    });
-
-    return serializeIncident(incident);
-  });
+      return serializeIncident(updatedIncident);
+    },
+    { session: existingSession }
+  );
 }
 
 module.exports = {

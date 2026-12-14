@@ -9,8 +9,8 @@ function notFoundHandler(req, _res, next) {
 
 /**
  * Centralized Express error handler.
- * Maps known operational, validation, JWT, and duplicate-key errors to safe
- * JSON responses without leaking secrets, stack traces, or DB internals.
+ * Maps known operational, validation, JWT, duplicate-key, and write-conflict
+ * errors to safe JSON responses without leaking secrets, stack traces, or DB internals.
  */
 function errorHandler(err, _req, res, _next) {
   if (err instanceof ApiError) {
@@ -63,6 +63,14 @@ function errorHandler(err, _req, res, _next) {
     return res.status(409).json({
       success: false,
       message: `A record with this ${duplicateField} already exists`,
+    });
+  }
+
+  if (err && (err.code === 112 || err.codeName === 'WriteConflict')) {
+    return res.status(409).json({
+      success: false,
+      message:
+        'A concurrent update conflicted with this request. Please refresh and try again.',
     });
   }
 

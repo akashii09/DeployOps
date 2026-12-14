@@ -5,14 +5,26 @@ const User = require('../models/User');
 const ApiError = require('../utils/ApiError');
 const { serializeUser } = require('../utils/userSerializer');
 const { recordAuditLog } = require('./auditService');
+const { runInTransaction } = require('../utils/transaction');
 
 const SALT_ROUNDS = 10;
 
+function extractCreatedDoc(result) {
+  return Array.isArray(result) ? result[0] : result;
+}
+
 /**
- * Registers a new public user account and writes a `USER_REGISTERED` audit log.
- * Role is always forced to 'viewer' regardless of client input.
+ * Registers a new public user account and writes a `USER_REGISTERED` audit log
+ * atomically inside a transaction. Role is always forced to 'viewer' regardless
+ * of client input, and password hashing executes outside the transaction.
  */
-async function registerUser({ name, email, password, ipAddress = null }) {
+async function registerUser({
+  name,
+  email,
+  password,
+  ipAddress = null,
+  session: existingSession = null,
+}) {
   const normalizedEmail = email.trim().toLowerCase();
 
   const existingUser = await User.findOne({ email: normalizedEmail });
@@ -22,34 +34,54 @@ async function registerUser({ name, email, password, ipAddress = null }) {
 
   const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
 
-  const user = await User.create({
-    name: name.trim(),
-    email: normalizedEmail,
-    passwordHash,
-    role: 'viewer',
-  });
+  return runInTransaction(
+    async (session) => {
+      const user = extractCreatedDoc(
+        await User.create(
+          [
+            {
+              name: name.trim(),
+              email: normalizedEmail,
+              passwordHash,
+              role: 'viewer',
+            },
+          ],
+          { session }
+        )
+      );
 
-  await recordAuditLog({
-    actor: user._id,
-    actorType: 'user',
-    action: 'USER_REGISTERED',
-    targetModel: 'User',
-    targetId: user._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      role: user.role,
+      await recordAuditLog({
+        actor: user._id,
+        actorType: 'user',
+        action: 'USER_REGISTERED',
+        targetModel: 'User',
+        targetId: user._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          role: user.role,
+        },
+        session,
+      });
+
+      return serializeUser(user);
     },
-  });
-
-  return serializeUser(user);
+    { session: existingSession }
+  );
 }
 
 /**
  * Authenticates an existing user, issues an HS256-signed JWT, and logs
  * authentication outcomes (`LOGIN_SUCCESS`, `LOGIN_FAILED`, `LOGIN_BLOCKED_INACTIVE`).
+ * Password verification and JWT signing run outside the transaction; successful
+ * login persistence (`lastLoginAt` and `LOGIN_SUCCESS` audit) executes atomically.
  */
-async function loginUser({ email, password, ipAddress = null }) {
+async function loginUser({
+  email,
+  password,
+  ipAddress = null,
+  session: existingSession = null,
+}) {
   const normalizedEmail = email.trim().toLowerCase();
 
   // Explicitly select `passwordHash` because the User schema sets `select: false`.
@@ -111,9 +143,6 @@ async function loginUser({ email, password, ipAddress = null }) {
     throw new ApiError(500, 'Authentication configuration is missing');
   }
 
-  user.lastLoginAt = new Date();
-  await user.save();
-
   const token = jwt.sign(
     {
       sub: String(user._id),
@@ -126,22 +155,33 @@ async function loginUser({ email, password, ipAddress = null }) {
     }
   );
 
-  await recordAuditLog({
-    actor: user._id,
-    actorType: 'user',
-    action: 'LOGIN_SUCCESS',
-    targetModel: 'User',
-    targetId: user._id,
-    status: 'success',
-    ipAddress,
-    metadata: {
-      role: user.role,
+  const serializedUser = await runInTransaction(
+    async (session) => {
+      user.lastLoginAt = new Date();
+      await user.save({ session });
+
+      await recordAuditLog({
+        actor: user._id,
+        actorType: 'user',
+        action: 'LOGIN_SUCCESS',
+        targetModel: 'User',
+        targetId: user._id,
+        status: 'success',
+        ipAddress,
+        metadata: {
+          role: user.role,
+        },
+        session,
+      });
+
+      return serializeUser(user);
     },
-  });
+    { session: existingSession }
+  );
 
   return {
     token,
-    user: serializeUser(user),
+    user: serializedUser,
   };
 }
 
