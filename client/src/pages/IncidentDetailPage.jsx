@@ -10,7 +10,10 @@ import {
   Flame,
   GitCommit,
   Info,
+  Link2,
+  Loader2,
   MessageSquare,
+  Pencil,
   PlusCircle,
   RefreshCw,
   Rocket,
@@ -18,12 +21,19 @@ import {
   X,
 } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
+import IncidentAssignModal from '../components/incidents/IncidentAssignModal';
+import IncidentEditModal from '../components/incidents/IncidentEditModal';
+import IncidentLinkDeploymentModal from '../components/incidents/IncidentLinkDeploymentModal';
 import IncidentStatusModal from '../components/incidents/IncidentStatusModal';
 import StatusBadge from '../components/StatusBadge';
 import { useAuth } from '../hooks/useAuth';
 import DashboardLayout from '../layouts/DashboardLayout';
 import { getDeploymentById } from '../services/deploymentService';
-import { getIncidentById } from '../services/incidentService';
+import {
+  addIncidentComment,
+  getIncidentById,
+  updateIncident,
+} from '../services/incidentService';
 import { getServiceById } from '../services/serviceService';
 import { extractApiError } from '../utils/apiHelpers';
 import {
@@ -156,7 +166,17 @@ function IncidentDetailPage() {
     INITIAL_SUBRESOURCE_STATE
   );
   const [pendingStatusTarget, setPendingStatusTarget] = useState(null);
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
+  const [isLinkDeploymentModalOpen, setIsLinkDeploymentModalOpen] =
+    useState(false);
+  const [knownDevelopersById, setKnownDevelopersById] = useState({});
+  const [assignError, setAssignError] = useState('');
+  const [isSubmittingAssign, setIsSubmittingAssign] = useState(false);
   const [successMessage, setSuccessMessage] = useState('');
+  const [commentMessage, setCommentMessage] = useState('');
+  const [commentError, setCommentError] = useState('');
+  const [isSubmittingComment, setIsSubmittingComment] = useState(false);
 
   const incidentRequestIdRef = useRef(0);
   const serviceRequestIdRef = useRef(0);
@@ -168,6 +188,14 @@ function IncidentDetailPage() {
 
   const lifecycleTriggerRef = useRef(null);
   const lifecycleSectionRef = useRef(null);
+  const editTriggerRef = useRef(null);
+  const assignTriggerRef = useRef(null);
+  const linkDeploymentTriggerRef = useRef(null);
+  const overviewSectionRef = useRef(null);
+  const commentTextareaRef = useRef(null);
+  const commentSubmitInFlightRef = useRef(false);
+  const assignSubmitInFlightRef = useRef(false);
+  const activeIncidentIdRef = useRef(id);
 
   const loadTargetService = useCallback(async (serviceId) => {
     if (serviceControllerRef.current) {
@@ -356,8 +384,20 @@ function IncidentDetailPage() {
   );
 
   useEffect(() => {
+    activeIncidentIdRef.current = id;
+    commentSubmitInFlightRef.current = false;
+    assignSubmitInFlightRef.current = false;
     setPendingStatusTarget(null);
+    setIsEditModalOpen(false);
+    setIsAssignModalOpen(false);
+    setIsLinkDeploymentModalOpen(false);
+    setKnownDevelopersById({});
+    setAssignError('');
+    setIsSubmittingAssign(false);
     setSuccessMessage('');
+    setCommentMessage('');
+    setCommentError('');
+    setIsSubmittingComment(false);
     setIncident(null);
     setLoadError(null);
     setServiceState(INITIAL_SUBRESOURCE_STATE);
@@ -379,7 +419,12 @@ function IncidentDetailPage() {
   }, [id, loadIncidentDetails]);
 
   const resolvedService = serviceState.data;
-  const resolvedDeployment = deploymentState.data;
+  const resolvedDeployment =
+    deploymentState.data &&
+    incident?.deployment &&
+    String(deploymentState.data.id) === String(incident.deployment)
+      ? deploymentState.data
+      : null;
   const timelineEntries = Array.isArray(incident?.timeline)
     ? incident.timeline
     : [];
@@ -395,7 +440,29 @@ function IncidentDetailPage() {
   const isCheckingDevOwnership = Boolean(
     isDeveloper && serviceState.isLoading
   );
+  const handleDevelopersLoaded = useCallback((developers) => {
+    setKnownDevelopersById((prev) => {
+      const next = { ...prev };
+      for (const dev of developers || []) {
+        if (dev?.id) {
+          next[String(dev.id)] = dev;
+        }
+      }
+      return next;
+    });
+  }, []);
+
   const canManageStatus = Boolean(incident) && (isAdmin || isOwningDeveloper);
+  const canEditIncident = Boolean(incident) && (isAdmin || isOwningDeveloper);
+  const canAssignAsAdmin = Boolean(incident) && isAdmin;
+  const canSelfManageAssignee =
+    Boolean(incident) && !isAdmin && isOwningDeveloper;
+  const canAddComment = Boolean(incident) && (isAdmin || isOwningDeveloper);
+  const canLinkDeployment = Boolean(incident) && (isAdmin || isOwningDeveloper);
+  const resolvedAssigneeDev =
+    incident?.assignedTo && knownDevelopersById[String(incident.assignedTo)]
+      ? knownDevelopersById[String(incident.assignedTo)]
+      : null;
   const isTerminal = incident?.status === 'closed';
   const availableStatusActions = incident?.status
     ? INCIDENT_STATUS_ACTIONS[incident.status] || []
@@ -554,6 +621,123 @@ function IncidentDetailPage() {
     );
   }
 
+  async function handleDeveloperAssignment(nextAssignee) {
+    if (
+      !canSelfManageAssignee ||
+      !incident?.id ||
+      assignSubmitInFlightRef.current ||
+      isSubmittingAssign
+    ) {
+      return;
+    }
+
+    const currentAssignee = incident.assignedTo
+      ? String(incident.assignedTo)
+      : null;
+    if (nextAssignee === currentAssignee) {
+      return;
+    }
+
+    const targetIncidentId = id;
+    assignSubmitInFlightRef.current = true;
+    setIsSubmittingAssign(true);
+    setAssignError('');
+    setSuccessMessage('');
+
+    try {
+      const response = await updateIncident(incident.id, {
+        assignedTo: nextAssignee,
+      });
+
+      if (activeIncidentIdRef.current !== targetIncidentId) {
+        return;
+      }
+
+      const updated = response?.data || null;
+      setIncident((prev) =>
+        prev
+          ? { ...prev, ...(updated || { assignedTo: nextAssignee }) }
+          : updated
+      );
+      setSuccessMessage(
+        nextAssignee === null
+          ? 'Incident unassigned successfully.'
+          : 'Incident assigned to you.'
+      );
+      loadIncidentDetails(targetIncidentId, { background: true });
+    } catch (err) {
+      if (activeIncidentIdRef.current !== targetIncidentId) {
+        return;
+      }
+
+      const parsed = extractApiError(
+        err,
+        'Unable to update incident assignee. Please try again.'
+      );
+      setAssignError(parsed.fieldErrors?.assignedTo || parsed.message);
+    } finally {
+      if (activeIncidentIdRef.current === targetIncidentId) {
+        assignSubmitInFlightRef.current = false;
+        setIsSubmittingAssign(false);
+      }
+    }
+  }
+
+  async function handleCommentSubmit(event) {
+    event.preventDefault();
+
+    if (!canAddComment || !incident?.id || commentSubmitInFlightRef.current) {
+      return;
+    }
+
+    const trimmed = commentMessage.trim();
+    if (!trimmed) {
+      setCommentError('Comment message cannot be empty.');
+      commentTextareaRef.current?.focus();
+      return;
+    }
+
+    if (trimmed.length > 2000) {
+      setCommentError('Comment message cannot exceed 2000 characters.');
+      commentTextareaRef.current?.focus();
+      return;
+    }
+
+    const targetIncidentId = id;
+    commentSubmitInFlightRef.current = true;
+    setIsSubmittingComment(true);
+    setCommentError('');
+    setSuccessMessage('');
+
+    try {
+      await addIncidentComment(incident.id, { message: trimmed });
+
+      if (activeIncidentIdRef.current !== targetIncidentId) {
+        return;
+      }
+
+      setCommentMessage('');
+      setCommentError('');
+      setSuccessMessage('Comment added successfully.');
+      loadIncidentDetails(targetIncidentId, { background: true });
+    } catch (err) {
+      if (activeIncidentIdRef.current !== targetIncidentId) {
+        return;
+      }
+
+      const parsed = extractApiError(
+        err,
+        'Unable to add comment. Please try again.'
+      );
+      setCommentError(parsed.fieldErrors?.message || parsed.message);
+    } finally {
+      if (activeIncidentIdRef.current === targetIncidentId) {
+        commentSubmitInFlightRef.current = false;
+        setIsSubmittingComment(false);
+      }
+    }
+  }
+
   const pageTitle = incident ? incident.title : 'Incident Details';
   const pageSubtitle = incident
     ? `${resolvedService?.name ? `${resolvedService.name} · ` : ''}${formatLabel(incident.severity)} severity`
@@ -675,7 +859,12 @@ function IncidentDetailPage() {
           )}
 
           {/* Overview Card */}
-          <section className="panel-card" aria-label="Incident overview">
+          <section
+            ref={overviewSectionRef}
+            tabIndex={-1}
+            className="panel-card panel-card-focusable"
+            aria-label="Incident overview"
+          >
             <header className="detail-card-header">
               <div className="detail-identity">
                 <div className="detail-title-row">
@@ -691,6 +880,23 @@ function IncidentDetailPage() {
                     : 'No incident description provided.'}
                 </p>
               </div>
+
+              {canEditIncident && (
+                <div className="detail-actions">
+                  <button
+                    ref={editTriggerRef}
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setSuccessMessage('');
+                      setIsEditModalOpen(true);
+                    }}
+                  >
+                    <Pencil size={14} aria-hidden="true" />
+                    <span>Edit Incident</span>
+                  </button>
+                </div>
+              )}
             </header>
 
             {incident.resolutionSummary?.trim() && (
@@ -758,63 +964,176 @@ function IncidentDetailPage() {
               <div className="detail-meta-item">
                 <dt className="detail-meta-label">Linked Deployment</dt>
                 <dd className="detail-meta-value">
-                  {!incident.deployment ? (
-                    <span className="detail-empty-val">None linked</span>
-                  ) : deploymentState.isLoading ? (
-                    <span className="detail-empty-val">
-                      Loading deployment...
-                    </span>
-                  ) : resolvedDeployment ? (
-                    <div className="deployment-service-cell">
-                      <Link
-                        to={`/deployments/${resolvedDeployment.id}`}
-                        className="service-name-link"
-                      >
-                        {resolvedDeployment.version}
-                      </Link>
-                      <StatusBadge value={resolvedDeployment.status} />
-                      <span className="activity-code">
-                        <GitCommit size={12} aria-hidden="true" />
-                        <span>
-                          {formatShortSha(resolvedDeployment.commitSha)}
-                        </span>
+                  <div className="incident-linked-deployment-wrap">
+                    {!incident.deployment ? (
+                      <span className="detail-empty-val">None linked</span>
+                    ) : deploymentState.isLoading && !resolvedDeployment ? (
+                      <span className="detail-empty-val">
+                        Loading deployment...
                       </span>
-                    </div>
-                  ) : (
-                    <div className="deployment-service-cell">
-                      <Link
-                        to={`/deployments/${incident.deployment}`}
-                        className="service-name-link"
-                      >
-                        Deployment {formatShortId(incident.deployment)}
-                      </Link>
-                      {deploymentState.error && (
-                        <button
-                          type="button"
-                          className="inline-filter-link"
-                          onClick={() =>
-                            loadTargetDeployment(incident.deployment)
-                          }
+                    ) : resolvedDeployment ? (
+                      <div className="deployment-service-cell">
+                        <Link
+                          to={`/deployments/${resolvedDeployment.id}`}
+                          className="service-name-link"
                         >
-                          Retry
-                        </button>
-                      )}
-                    </div>
-                  )}
+                          {resolvedDeployment.version}
+                        </Link>
+                        <StatusBadge value={resolvedDeployment.status} />
+                        <span className="activity-code">
+                          <GitCommit size={12} aria-hidden="true" />
+                          <span>
+                            {formatShortSha(resolvedDeployment.commitSha)}
+                          </span>
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="deployment-service-cell">
+                        <Link
+                          to={`/deployments/${incident.deployment}`}
+                          className="service-name-link"
+                        >
+                          Deployment {formatShortId(incident.deployment)}
+                        </Link>
+                        {deploymentState.error && (
+                          <button
+                            type="button"
+                            className="inline-filter-link"
+                            onClick={() =>
+                              loadTargetDeployment(incident.deployment)
+                            }
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {canLinkDeployment && (
+                      <button
+                        ref={linkDeploymentTriggerRef}
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => {
+                          setSuccessMessage('');
+                          setIsLinkDeploymentModalOpen(true);
+                        }}
+                      >
+                        <Link2 size={13} aria-hidden="true" />
+                        <span>
+                          {incident.deployment
+                            ? 'Change Deployment'
+                            : 'Link Deployment'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </dd>
               </div>
 
               <div className="detail-meta-item">
                 <dt className="detail-meta-label">Assigned Developer</dt>
                 <dd className="detail-meta-value">
-                  {incident.assignedTo ? (
-                    <span
-                      className={`owner-tag ${isSelfAssignee ? 'owner-tag-self' : ''}`}
+                  <div className="incident-linked-deployment-wrap">
+                    {incident.assignedTo ? (
+                      resolvedAssigneeDev ? (
+                        <span className="incident-assignee-identity">
+                          <strong>{resolvedAssigneeDev.name}</strong>{' '}
+                          <span className="incident-assignee-email">
+                            ({resolvedAssigneeDev.email})
+                          </span>
+                        </span>
+                      ) : (
+                        <span
+                          className={`owner-tag ${isSelfAssignee ? 'owner-tag-self' : ''}`}
+                        >
+                          {formatOwnerDisplay(incident.assignedTo, user?.id)}
+                        </span>
+                      )
+                    ) : (
+                      <span className="detail-empty-val">Unassigned</span>
+                    )}
+
+                    {canAssignAsAdmin && (
+                      <button
+                        ref={assignTriggerRef}
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => {
+                          setSuccessMessage('');
+                          setAssignError('');
+                          setIsAssignModalOpen(true);
+                        }}
+                      >
+                        <UserCheck size={13} aria-hidden="true" />
+                        <span>Change Assignee</span>
+                      </button>
+                    )}
+
+                    {canSelfManageAssignee && (
+                      <div className="incident-assignee-actions">
+                        {!isSelfAssignee && user?.id && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() =>
+                              handleDeveloperAssignment(String(user.id))
+                            }
+                            disabled={isSubmittingAssign}
+                          >
+                            {isSubmittingAssign ? (
+                              <>
+                                <Loader2
+                                  size={13}
+                                  className="icon-spin"
+                                  aria-hidden="true"
+                                />
+                                <span>Updating...</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserCheck size={13} aria-hidden="true" />
+                                <span>Assign to me</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
+                        {Boolean(incident.assignedTo) && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => handleDeveloperAssignment(null)}
+                            disabled={isSubmittingAssign}
+                          >
+                            {isSubmittingAssign ? (
+                              <>
+                                <Loader2
+                                  size={13}
+                                  className="icon-spin"
+                                  aria-hidden="true"
+                                />
+                                <span>Updating...</span>
+                              </>
+                            ) : (
+                              <>
+                                <X size={13} aria-hidden="true" />
+                                <span>Unassign</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {assignError && (
+                    <p
+                      className="form-error incident-assignee-error"
+                      role="alert"
                     >
-                      {formatOwnerDisplay(incident.assignedTo, user?.id)}
-                    </span>
-                  ) : (
-                    <span className="detail-empty-val">Unassigned</span>
+                      {assignError}
+                    </p>
                   )}
                 </dd>
               </div>
@@ -959,13 +1278,15 @@ function IncidentDetailPage() {
             )}
           </section>
 
-          {/* Read-only Chronological Incident Timeline */}
+          {/* Chronological Incident Timeline */}
           <section className="panel-card" aria-label="Incident timeline">
             <header className="panel-header">
               <div>
                 <h2 className="panel-title">Incident Timeline</h2>
                 <p className="panel-subtitle">
-                  Chronological history of incident events (read-only).
+                  {canAddComment
+                    ? 'Chronological history of incident events and comments.'
+                    : 'Chronological history of incident events (read-only).'}
                 </p>
               </div>
               <span className="badge badge-neutral">
@@ -1068,6 +1389,91 @@ function IncidentDetailPage() {
                 })}
               </ol>
             )}
+
+            {canAddComment && (
+              <form
+                className="incident-comment-form"
+                onSubmit={handleCommentSubmit}
+                noValidate
+              >
+                <div className="form-field">
+                  <div className="incident-comment-label-row">
+                    <label htmlFor="incident-comment-input" className="form-label">
+                      Add Comment
+                    </label>
+                    <span className="form-hint">
+                      {commentMessage.trim().length} / 2000
+                    </span>
+                  </div>
+
+                  {commentError && (
+                    <div
+                      id="incident-comment-error"
+                      className="alert alert-error incident-comment-alert"
+                      role="alert"
+                    >
+                      <AlertCircle
+                        size={16}
+                        aria-hidden="true"
+                        className="alert-icon"
+                      />
+                      <span>{commentError}</span>
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={commentTextareaRef}
+                    id="incident-comment-input"
+                    name="message"
+                    rows={3}
+                    maxLength={2000}
+                    className={`form-input form-textarea ${commentError ? 'form-input-error' : ''}`}
+                    placeholder="Share investigation updates, root-cause findings, or next steps..."
+                    value={commentMessage}
+                    onChange={(event) => {
+                      setCommentMessage(event.target.value);
+                      if (commentError && event.target.value.trim()) {
+                        setCommentError('');
+                      }
+                    }}
+                    aria-invalid={Boolean(commentError)}
+                    aria-describedby={
+                      commentError
+                        ? 'incident-comment-error'
+                        : 'incident-comment-hint'
+                    }
+                    disabled={isSubmittingComment}
+                  />
+
+                  <div className="incident-comment-footer">
+                    <p id="incident-comment-hint" className="form-hint">
+                      Appends a comment entry to the incident timeline.
+                    </p>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                      disabled={isSubmittingComment}
+                    >
+                      {isSubmittingComment ? (
+                        <>
+                          <Loader2
+                            size={15}
+                            className="icon-spin"
+                            aria-hidden="true"
+                          />
+                          <span>Adding Comment...</span>
+                        </>
+                      ) : (
+                        <>
+                          <MessageSquare size={15} aria-hidden="true" />
+                          <span>Add Comment</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
           </section>
         </div>
       )}
@@ -1093,6 +1499,123 @@ function IncidentDetailPage() {
           canManageStatus={canManageStatus}
           returnFocusRef={lifecycleTriggerRef}
           fallbackFocusRef={lifecycleSectionRef}
+        />
+      )}
+
+      {canEditIncident && (
+        <IncidentEditModal
+          isOpen={isEditModalOpen}
+          incident={incident}
+          onClose={() => setIsEditModalOpen(false)}
+          onSuccess={(updatedIncident) => {
+            setIsEditModalOpen(false);
+            if (updatedIncident) {
+              setIncident((prev) =>
+                prev ? { ...prev, ...updatedIncident } : updatedIncident
+              );
+            }
+            setSuccessMessage('Incident updated successfully.');
+            loadIncidentDetails(id, { background: true });
+          }}
+          canEditIncident={canEditIncident}
+          returnFocusRef={editTriggerRef}
+          fallbackFocusRef={overviewSectionRef}
+        />
+      )}
+
+      {canAssignAsAdmin && (
+        <IncidentAssignModal
+          isOpen={isAssignModalOpen}
+          incident={incident}
+          onClose={() => setIsAssignModalOpen(false)}
+          onDevelopersLoaded={handleDevelopersLoaded}
+          onSuccess={(updatedIncident, nextAssignee, selectedDeveloper) => {
+            setIsAssignModalOpen(false);
+            setAssignError('');
+            if (selectedDeveloper?.id) {
+              setKnownDevelopersById((prev) => ({
+                ...prev,
+                [String(selectedDeveloper.id)]: selectedDeveloper,
+              }));
+            }
+            if (updatedIncident) {
+              setIncident((prev) =>
+                prev ? { ...prev, ...updatedIncident } : updatedIncident
+              );
+            } else {
+              setIncident((prev) =>
+                prev ? { ...prev, assignedTo: nextAssignee } : prev
+              );
+            }
+
+            setSuccessMessage(
+              nextAssignee === null
+                ? 'Incident unassigned successfully.'
+                : selectedDeveloper?.name
+                  ? `Incident assigned to ${selectedDeveloper.name}.`
+                  : 'Incident assignee updated successfully.'
+            );
+            loadIncidentDetails(id, { background: true });
+          }}
+          isAdmin={isAdmin}
+          returnFocusRef={assignTriggerRef}
+          fallbackFocusRef={overviewSectionRef}
+        />
+      )}
+
+      {canLinkDeployment && (
+        <IncidentLinkDeploymentModal
+          isOpen={isLinkDeploymentModalOpen}
+          incident={incident}
+          service={resolvedService}
+          onClose={() => setIsLinkDeploymentModalOpen(false)}
+          onSuccess={(updatedIncident, linkedDep, wasReplacing) => {
+            setIsLinkDeploymentModalOpen(false);
+            if (deploymentControllerRef.current) {
+              deploymentControllerRef.current.abort();
+              deploymentControllerRef.current = null;
+            }
+            deploymentRequestIdRef.current += 1;
+
+            const nextDeploymentId =
+              updatedIncident?.deployment ?? linkedDep?.id ?? null;
+            if (
+              linkedDep?.id &&
+              nextDeploymentId &&
+              String(linkedDep.id) === String(nextDeploymentId)
+            ) {
+              setDeploymentState({
+                data: linkedDep,
+                isLoading: false,
+                error: null,
+              });
+            } else {
+              setDeploymentState(INITIAL_SUBRESOURCE_STATE);
+            }
+
+            if (updatedIncident) {
+              setIncident((prev) =>
+                prev ? { ...prev, ...updatedIncident } : updatedIncident
+              );
+            } else if (linkedDep?.id) {
+              setIncident((prev) =>
+                prev ? { ...prev, deployment: String(linkedDep.id) } : prev
+              );
+            }
+
+            const versionLabel = linkedDep?.version
+              ? ` (${linkedDep.version})`
+              : '';
+            setSuccessMessage(
+              wasReplacing
+                ? `Linked deployment updated${versionLabel}.`
+                : `Deployment linked to incident${versionLabel}.`
+            );
+            loadIncidentDetails(id, { background: true });
+          }}
+          canLinkDeployment={canLinkDeployment}
+          returnFocusRef={linkDeploymentTriggerRef}
+          fallbackFocusRef={overviewSectionRef}
         />
       )}
     </DashboardLayout>
