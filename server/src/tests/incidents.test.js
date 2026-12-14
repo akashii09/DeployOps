@@ -10,6 +10,7 @@ const Deployment = require('../models/Deployment');
 const Incident = require('../models/Incident');
 const IncidentTimeline = require('../models/IncidentTimeline');
 const AuditLog = require('../models/AuditLog');
+const { runInTransaction } = require('../utils/transaction');
 
 const TEST_JWT_SECRET = 'phase5-incidents-test-jwt-secret';
 
@@ -96,10 +97,46 @@ const originalDeploymentFindById = Deployment.findById;
 const originalIncidentCreate = Incident.create;
 const originalIncidentFind = Incident.find;
 const originalIncidentFindById = Incident.findById;
+const originalIncidentFindOneAndUpdate = Incident.findOneAndUpdate;
 const originalIncidentCountDocuments = Incident.countDocuments;
 const originalTimelineCreate = IncidentTimeline.create;
 const originalTimelineFind = IncidentTimeline.find;
 const originalAuditCreate = AuditLog.create;
+const originalMongooseStartSession = mongoose.startSession;
+
+function unwrapCreateDoc(payload) {
+  return Array.isArray(payload) ? payload[0] : payload;
+}
+
+function createMockSession(tracker = null) {
+  const session = {
+    id: `mock-session-${Math.random().toString(36).slice(2, 8)}`,
+    startCalls: 0,
+    commitCalls: 0,
+    abortCalls: 0,
+    endCalls: 0,
+    startTransaction() {
+      this.startCalls += 1;
+      if (tracker) tracker.startCalls += 1;
+    },
+    async commitTransaction() {
+      this.commitCalls += 1;
+      if (tracker) tracker.commitCalls += 1;
+    },
+    async abortTransaction() {
+      this.abortCalls += 1;
+      if (tracker) tracker.abortCalls += 1;
+    },
+    async endSession() {
+      this.endCalls += 1;
+      if (tracker) tracker.endCalls += 1;
+    },
+  };
+  if (tracker) {
+    tracker.sessions.push(session);
+  }
+  return session;
+}
 
 function restoreModelMethods() {
   User.findById = async (id) => usersById.get(String(id)) || null;
@@ -109,16 +146,35 @@ function restoreModelMethods() {
   Incident.create = originalIncidentCreate;
   Incident.find = originalIncidentFind;
   Incident.findById = originalIncidentFindById;
+  Incident.findOneAndUpdate = originalIncidentFindOneAndUpdate;
   Incident.countDocuments = originalIncidentCountDocuments;
   IncidentTimeline.create = originalTimelineCreate;
   IncidentTimeline.find = originalTimelineFind;
   AuditLog.create = originalAuditCreate;
+  mongoose.startSession = async () => createMockSession();
+}
+
+function attachAtomicStatusMock(doc, capturedCalls = []) {
+  Incident.findOneAndUpdate = async (filter, update, options) => {
+    capturedCalls.push({ filter, update, options });
+    if (
+      String(filter?._id) !== String(doc._id) ||
+      doc.status !== filter?.status
+    ) {
+      return null;
+    }
+
+    const setFields = update?.$set || {};
+    Object.assign(doc, setFields);
+    return new Incident(doc.toObject());
+  };
 }
 
 describe('Phase 5 Incidents API (offline HTTP tests)', () => {
   before(async () => {
     originalJwtSecret = process.env.JWT_SECRET;
     process.env.JWT_SECRET = TEST_JWT_SECRET;
+    mongoose.startSession = async () => createMockSession();
 
     await new Promise((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -137,10 +193,12 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
     Incident.create = originalIncidentCreate;
     Incident.find = originalIncidentFind;
     Incident.findById = originalIncidentFindById;
+    Incident.findOneAndUpdate = originalIncidentFindOneAndUpdate;
     Incident.countDocuments = originalIncidentCountDocuments;
     IncidentTimeline.create = originalTimelineCreate;
     IncidentTimeline.find = originalTimelineFind;
     AuditLog.create = originalAuditCreate;
+    mongoose.startSession = originalMongooseStartSession;
 
     if (originalJwtSecret === undefined) {
       delete process.env.JWT_SECRET;
@@ -287,22 +345,24 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
     Incident.create = async (payload) =>
       new Incident({
         _id: incidentId,
-        ...payload,
+        ...unwrapCreateDoc(payload),
         createdAt: new Date(),
         updatedAt: new Date(),
       });
 
     IncidentTimeline.create = async (entry) => {
-      timelineCalls.push(entry);
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
       return new IncidentTimeline({
         _id: new mongoose.Types.ObjectId(),
-        ...entry,
+        ...normalized,
       });
     };
 
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     const res = await fetch(`${baseUrl}/api/incidents`, {
@@ -801,12 +861,14 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
 
     Incident.findById = async () => doc;
     IncidentTimeline.create = async (entry) => {
-      timelineCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
     };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     // Empty body -> 400
@@ -912,16 +974,19 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
       status: 'open',
       startedAt: initialStartedAt,
     });
-    doc.save = async () => doc;
+    const findOneAndUpdateCalls = [];
+    attachAtomicStatusMock(doc, findOneAndUpdateCalls);
 
-    Incident.findById = async () => doc;
+    Incident.findById = async () => new Incident(doc.toObject());
     IncidentTimeline.create = async (entry) => {
-      timelineCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
     };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     // 1. open -> acknowledged (startedAt remains unchanged)
@@ -1101,6 +1166,24 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
     assert.ok(
       auditCalls.every((entry) => entry.action === 'INCIDENT_STATUS_CHANGED')
     );
+    assert.equal(findOneAndUpdateCalls.length, 7);
+    assert.deepEqual(findOneAndUpdateCalls[0].filter, {
+      _id: incidentId,
+      status: 'open',
+    });
+    assert.equal(findOneAndUpdateCalls[0].options.new, true);
+    assert.equal(findOneAndUpdateCalls[0].options.runValidators, true);
+    assert.ok(findOneAndUpdateCalls[0].options.session);
+    assert.deepEqual(findOneAndUpdateCalls[3].update.$set, {
+      status: 'open',
+      resolvedAt: null,
+      resolutionSummary: '',
+    });
+    assert.deepEqual(findOneAndUpdateCalls[6].update.$set, {
+      status: 'closed',
+    });
+    assert.ok(doc.resolvedAt instanceof Date);
+    assert.equal(doc.resolutionSummary, 'Verified permanently fixed.');
   });
 
   it('rejects all invalid, repeated, and closed-state status transitions', async () => {
@@ -1193,15 +1276,18 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
         severity: 'high',
         status: 'investigating',
       });
-    IncidentTimeline.create = async (entry) =>
-      new IncidentTimeline({
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      return new IncidentTimeline({
         _id: new mongoose.Types.ObjectId(),
-        ...entry,
+        ...normalized,
         createdAt: new Date(),
       });
+    };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     const emptyCommentRes = await fetch(
@@ -1292,12 +1378,14 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
       return null;
     };
     IncidentTimeline.create = async (entry) => {
-      timelineCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
     };
     AuditLog.create = async (entry) => {
-      auditCalls.push(entry);
-      return entry;
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
     };
 
     // Mismatched service -> 400
@@ -1368,7 +1456,7 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
     Incident.create = async (payload) =>
       new Incident({
         _id: new mongoose.Types.ObjectId(),
-        ...payload,
+        ...unwrapCreateDoc(payload),
       });
     IncidentTimeline.create = async (entry) => entry;
     AuditLog.create = async () => {
@@ -1700,6 +1788,7 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
 
     for (const status of ['acknowledged', 'investigating', 'resolved']) {
       let saved = false;
+      let conditionalUpdateCalled = false;
       const timelineCalls = [];
       const auditCalls = [];
 
@@ -1721,6 +1810,10 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
       doc.save = async () => {
         saved = true;
         return doc;
+      };
+      Incident.findOneAndUpdate = async () => {
+        conditionalUpdateCalled = true;
+        return null;
       };
 
       Incident.findById = async () => doc;
@@ -1756,8 +1849,1619 @@ describe('Phase 5 Incidents API (offline HTTP tests)', () => {
       assert.equal(body.success, false);
       assert.equal(doc.status, status);
       assert.equal(saved, false);
+      assert.equal(conditionalUpdateCalled, false);
       assert.equal(timelineCalls.length, 0);
       assert.equal(auditCalls.length, 0);
     }
+  });
+
+  it('allows Admin assignment, Admin/owner Developer unassignment, and rejects invalid PATCH assignee targets', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const devOneToken = signToken(usersById.get(String(devOneId)));
+    const serviceId = new mongoose.Types.ObjectId();
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'billing-api',
+        environment: 'production',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    const timelineCalls = [];
+    const auditCalls = [];
+    let savedCount = 0;
+
+    const doc = new Incident({
+      _id: new mongoose.Types.ObjectId(),
+      title: 'Billing timeout incident',
+      description: 'Investigating timeouts on billing charge endpoint.',
+      service: serviceId,
+      reportedBy: adminId,
+      assignedTo: null,
+      severity: 'high',
+      status: 'open',
+    });
+    doc.save = async () => {
+      savedCount += 1;
+      return doc;
+    };
+
+    Incident.findById = async () => doc;
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
+    };
+    AuditLog.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
+    };
+
+    // 1. Admin assigns to active Developer -> 200 + timeline + audit
+    const adminAssignRes = await fetch(`${baseUrl}/api/incidents/${doc._id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ assignedTo: String(devTwoId) }),
+    });
+    const adminAssignBody = await adminAssignRes.json();
+
+    assert.equal(adminAssignRes.status, 200);
+    assert.equal(adminAssignBody.data.assignedTo, String(devTwoId));
+    assert.equal(savedCount, 1);
+    assert.equal(timelineCalls.length, 1);
+    assert.equal(timelineCalls[0].eventType, 'assignment');
+    assert.equal(timelineCalls[0].metadata.previousAssignedTo, null);
+    assert.equal(timelineCalls[0].metadata.newAssignedTo, String(devTwoId));
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].action, 'INCIDENT_UPDATED');
+
+    // 2. Submitting unchanged assignee does NOT emit a duplicate assignment timeline
+    const unchangedRes = await fetch(`${baseUrl}/api/incidents/${doc._id}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        assignedTo: String(devTwoId),
+        title: 'Billing timeout incident updated',
+      }),
+    });
+    assert.equal(unchangedRes.status, 200);
+    assert.equal(savedCount, 2);
+    assert.equal(timelineCalls.length, 1);
+    assert.equal(auditCalls.length, 2);
+
+    // 3. Admin unassigns via assignedTo: null -> 200 + assignment timeline
+    const adminUnassignRes = await fetch(
+      `${baseUrl}/api/incidents/${doc._id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ assignedTo: null }),
+      }
+    );
+    const adminUnassignBody = await adminUnassignRes.json();
+
+    assert.equal(adminUnassignRes.status, 200);
+    assert.equal(adminUnassignBody.data.assignedTo, null);
+    assert.equal(savedCount, 3);
+    assert.equal(timelineCalls.length, 2);
+    assert.equal(timelineCalls[1].eventType, 'assignment');
+    assert.equal(timelineCalls[1].message, 'Incident unassigned');
+    assert.equal(timelineCalls[1].metadata.previousAssignedTo, String(devTwoId));
+    assert.equal(timelineCalls[1].metadata.newAssignedTo, null);
+
+    // 4. Owning Developer assigns self, then unassigns via assignedTo: null -> 200
+    doc.assignedTo = devOneId;
+    const ownerUnassignRes = await fetch(
+      `${baseUrl}/api/incidents/${doc._id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({ assignedTo: null }),
+      }
+    );
+    const ownerUnassignBody = await ownerUnassignRes.json();
+
+    assert.equal(ownerUnassignRes.status, 200);
+    assert.equal(ownerUnassignBody.data.assignedTo, null);
+    assert.equal(savedCount, 4);
+    assert.equal(timelineCalls.length, 3);
+    assert.equal(timelineCalls[2].eventType, 'assignment');
+    assert.equal(timelineCalls[2].metadata.previousAssignedTo, String(devOneId));
+    assert.equal(timelineCalls[2].metadata.newAssignedTo, null);
+
+    // 5. Rejects inactive Developer (400), non-Developer Admin/Viewer (400), and missing user (404)
+    const invalidTargets = [
+      { targetId: String(inactiveDevId), expectedStatus: 400 },
+      { targetId: String(adminId), expectedStatus: 400 },
+      { targetId: String(viewerId), expectedStatus: 400 },
+      { targetId: String(new mongoose.Types.ObjectId()), expectedStatus: 404 },
+    ];
+
+    for (const testCase of invalidTargets) {
+      const res = await fetch(`${baseUrl}/api/incidents/${doc._id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ assignedTo: testCase.targetId }),
+      });
+      const body = await res.json();
+
+      assert.equal(res.status, testCase.expectedStatus);
+      assert.equal(body.success, false);
+    }
+
+    assert.equal(savedCount, 4);
+    assert.equal(timelineCalls.length, 3);
+  });
+
+  it('prevents lost updates on competing open -> acknowledged and open -> investigating transitions with 409', async () => {
+    const devOneToken = signToken(usersById.get(String(devOneId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const timelineCalls = [];
+    const auditCalls = [];
+    const capturedUpdates = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'edge-api',
+        environment: 'production',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    const doc = new Incident({
+      _id: incidentId,
+      title: 'Concurrent open transition test',
+      description: 'Verifying atomic conditional update prevents overwrite.',
+      service: serviceId,
+      reportedBy: devOneId,
+      severity: 'high',
+      status: 'open',
+      startedAt: new Date('2026-12-10T08:00:00.000Z'),
+    });
+
+    // Barrier ensures both concurrent requests read `open` before either updates.
+    let releaseReads;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCount = 0;
+
+    Incident.findById = async () => {
+      const snapshot = new Incident(doc.toObject());
+      readCount += 1;
+      if (readCount === 2) {
+        releaseReads();
+      }
+      await bothReadPromise;
+      return snapshot;
+    };
+
+    attachAtomicStatusMock(doc, capturedUpdates);
+
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
+    };
+    AuditLog.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
+    };
+
+    const [ackRes, invRes] = await Promise.all([
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({ status: 'acknowledged' }),
+      }),
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({ status: 'investigating' }),
+      }),
+    ]);
+
+    const ackBody = await ackRes.json();
+    const invBody = await invRes.json();
+    const results = [
+      { status: ackRes.status, body: ackBody, target: 'acknowledged' },
+      { status: invRes.status, body: invBody, target: 'investigating' },
+    ];
+
+    const winner = results.find((r) => r.status === 200);
+    const loser = results.find((r) => r.status === 409);
+
+    assert.ok(winner, 'Expected one request to succeed with 200');
+    assert.ok(loser, 'Expected competing stale request to fail with 409');
+    assert.equal(loser.body.success, false);
+    assert.match(
+      loser.body.message,
+      /Incident status was updated by another request/i
+    );
+    assert.equal(doc.status, winner.target);
+    assert.equal(winner.body.data.status, winner.target);
+
+    assert.equal(capturedUpdates.length, 2);
+    for (const call of capturedUpdates) {
+      assert.deepEqual(call.filter, { _id: incidentId, status: 'open' });
+      assert.equal(call.options.new, true);
+      assert.equal(call.options.runValidators, true);
+      assert.ok(call.options.session);
+    }
+
+    assert.equal(timelineCalls.length, 1);
+    assert.equal(timelineCalls[0].previousStatus, 'open');
+    assert.equal(timelineCalls[0].newStatus, winner.target);
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].metadata.newStatus, winner.target);
+  });
+
+  it('prevents stale resolved -> open from reopening a closed incident or erasing resolution data on concurrent resolved -> closed', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const existingResolvedAt = new Date('2026-12-10T09:00:00.000Z');
+    const existingSummary = 'Mitigated memory leak and verified stability.';
+    const timelineCalls = [];
+    const auditCalls = [];
+    const capturedUpdates = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'payments-api',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+
+    const doc = new Incident({
+      _id: incidentId,
+      title: 'Concurrent close vs reopen test',
+      description: 'Testing terminal closed protection under race.',
+      service: serviceId,
+      reportedBy: adminId,
+      severity: 'critical',
+      status: 'resolved',
+      startedAt: new Date('2026-12-10T08:00:00.000Z'),
+      resolvedAt: existingResolvedAt,
+      resolutionSummary: existingSummary,
+    });
+
+    let releaseReads;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCount = 0;
+
+    Incident.findById = async () => {
+      const snapshot = new Incident(doc.toObject());
+      const myOrder = ++readCount;
+      if (myOrder === 2) {
+        releaseReads();
+      }
+      await bothReadPromise;
+      // Ensure the second caller (`open`) executes update slightly after `close`
+      // so `resolved -> closed` deterministically commits first while `open` holds stale `resolved`.
+      if (myOrder === 2) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return snapshot;
+    };
+
+    attachAtomicStatusMock(doc, capturedUpdates);
+
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
+    };
+    AuditLog.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
+    };
+
+    const [closeRes, reopenRes] = await Promise.all([
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'closed' }),
+      }),
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'open' }),
+      }),
+    ]);
+
+    const closeBody = await closeRes.json();
+    const reopenBody = await reopenRes.json();
+
+    assert.equal(closeRes.status, 200);
+    assert.equal(closeBody.data.status, 'closed');
+    assert.equal(reopenRes.status, 409);
+    assert.equal(reopenBody.success, false);
+
+    assert.equal(doc.status, 'closed');
+    assert.equal(
+      doc.resolvedAt.toISOString(),
+      existingResolvedAt.toISOString()
+    );
+    assert.equal(doc.resolutionSummary, existingSummary);
+
+    assert.equal(capturedUpdates.length, 2);
+    assert.deepEqual(capturedUpdates[0].filter, {
+      _id: incidentId,
+      status: 'resolved',
+    });
+    assert.deepEqual(capturedUpdates[0].update.$set, { status: 'closed' });
+    assert.deepEqual(capturedUpdates[1].filter, {
+      _id: incidentId,
+      status: 'resolved',
+    });
+    assert.deepEqual(capturedUpdates[1].update.$set, {
+      status: 'open',
+      resolvedAt: null,
+      resolutionSummary: '',
+    });
+
+    assert.equal(timelineCalls.length, 1);
+    assert.equal(timelineCalls[0].newStatus, 'closed');
+    assert.equal(auditCalls.length, 1);
+    assert.equal(auditCalls[0].metadata.newStatus, 'closed');
+  });
+
+  it('rejects duplicate concurrent investigating -> resolved transitions with 409 and avoids duplicate timeline/audit entries', async () => {
+    const devOneToken = signToken(usersById.get(String(devOneId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const timelineCalls = [];
+    const auditCalls = [];
+    const capturedUpdates = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'auth-api',
+        environment: 'staging',
+        isActive: true,
+        owner: devOneId,
+      });
+
+    const doc = new Incident({
+      _id: incidentId,
+      title: 'Concurrent identical resolve test',
+      description: 'Testing duplicate resolve race protection.',
+      service: serviceId,
+      reportedBy: devOneId,
+      severity: 'medium',
+      status: 'investigating',
+      startedAt: new Date('2026-12-10T08:00:00.000Z'),
+    });
+
+    let releaseReads;
+    const bothReadPromise = new Promise((resolve) => {
+      releaseReads = resolve;
+    });
+    let readCount = 0;
+
+    Incident.findById = async () => {
+      const snapshot = new Incident(doc.toObject());
+      readCount += 1;
+      if (readCount === 2) {
+        releaseReads();
+      }
+      await bothReadPromise;
+      return snapshot;
+    };
+
+    attachAtomicStatusMock(doc, capturedUpdates);
+
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
+    };
+    AuditLog.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
+    };
+
+    const [resOne, resTwo] = await Promise.all([
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({
+          status: 'resolved',
+          resolutionSummary: 'First resolution summary.',
+        }),
+      }),
+      fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devOneToken}`,
+        },
+        body: JSON.stringify({
+          status: 'resolved',
+          resolutionSummary: 'Second resolution summary.',
+        }),
+      }),
+    ]);
+
+    const bodyOne = await resOne.json();
+    const bodyTwo = await resTwo.json();
+    const outcomes = [
+      { status: resOne.status, body: bodyOne },
+      { status: resTwo.status, body: bodyTwo },
+    ];
+
+    const winner = outcomes.find((o) => o.status === 200);
+    const loser = outcomes.find((o) => o.status === 409);
+
+    assert.ok(winner);
+    assert.ok(loser);
+    assert.equal(doc.status, 'resolved');
+    assert.equal(doc.resolutionSummary, winner.body.data.resolutionSummary);
+    assert.equal(capturedUpdates.length, 2);
+    assert.equal(timelineCalls.length, 2); // 1 status_change + 1 resolved
+    assert.equal(
+      timelineCalls.filter((entry) => entry.eventType === 'status_change')
+        .length,
+      1
+    );
+    assert.equal(
+      timelineCalls.filter((entry) => entry.eventType === 'resolved').length,
+      1
+    );
+    assert.equal(auditCalls.length, 1);
+  });
+
+  it('rejects resolving an incident when resolvedAt would precede startedAt without executing conditional update', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    let conditionalUpdateCalled = false;
+    const timelineCalls = [];
+    const auditCalls = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'clock-skew-svc',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+
+    Incident.findById = async () =>
+      new Incident({
+        _id: incidentId,
+        title: 'Future startedAt incident',
+        description: 'Testing resolvedAt >= startedAt check on query update.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'low',
+        status: 'investigating',
+        startedAt: new Date(Date.now() + 60 * 60 * 1000),
+      });
+
+    Incident.findOneAndUpdate = async () => {
+      conditionalUpdateCalled = true;
+      return null;
+    };
+    IncidentTimeline.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      timelineCalls.push(normalized);
+      return normalized;
+    };
+    AuditLog.create = async (entry) => {
+      const normalized = unwrapCreateDoc(entry);
+      auditCalls.push(normalized);
+      return normalized;
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        status: 'resolved',
+        resolutionSummary: 'Attempting resolve before startedAt.',
+      }),
+    });
+    const body = await res.json();
+
+    assert.equal(res.status, 400);
+    assert.equal(body.success, false);
+    assert.equal(body.errors?.[0]?.field, 'resolvedAt');
+    assert.equal(conditionalUpdateCalled, false);
+    assert.equal(timelineCalls.length, 0);
+    assert.equal(auditCalls.length, 0);
+  });
+
+  it('commits once and shares one transaction session across all writes for all 5 incident workflows', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-happy-svc',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    Deployment.findById = async () =>
+      new Deployment({
+        _id: deploymentId,
+        service: serviceId,
+        environment: 'production',
+        version: 'v1.2.3',
+        commitSha: '1234567',
+        initiatedBy: adminId,
+      });
+
+    const doc = new Incident({
+      _id: incidentId,
+      title: 'Transactional happy path incident',
+      description: 'Testing session forwarding and commit lifecycle.',
+      service: serviceId,
+      reportedBy: adminId,
+      severity: 'medium',
+      status: 'open',
+      startedAt: new Date('2026-12-10T08:00:00.000Z'),
+    });
+
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    let capturedSessions = [];
+
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.findById = async () => {
+      const snapshot = new Incident(doc.toObject());
+      snapshot.save = async (opts) => {
+        capturedSessions.push(opts?.session);
+        doc.title = snapshot.title;
+        doc.severity = snapshot.severity;
+        doc.deployment = snapshot.deployment;
+        return snapshot;
+      };
+      return snapshot;
+    };
+    Incident.create = async (payload, opts) => {
+      assert.ok(Array.isArray(payload));
+      capturedSessions.push(opts?.session);
+      return [new Incident({ _id: incidentId, ...payload[0] })];
+    };
+    Incident.findOneAndUpdate = async (filter, update, opts) => {
+      capturedSessions.push(opts?.session);
+      if (doc.status !== filter.status) {
+        return null;
+      }
+      Object.assign(doc, update.$set);
+      return new Incident(doc.toObject());
+    };
+    IncidentTimeline.create = async (payload, opts) => {
+      assert.ok(Array.isArray(payload));
+      capturedSessions.push(opts?.session);
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...payload[0],
+        }),
+      ];
+    };
+    AuditLog.create = async (payload, opts) => {
+      assert.ok(Array.isArray(payload));
+      capturedSessions.push(opts?.session);
+      return payload;
+    };
+
+    const requestFactories = [
+      () =>
+        fetch(`${baseUrl}/api/incidents`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({
+            title: 'Transactional happy path incident',
+            description: 'Testing session forwarding and commit lifecycle.',
+            service: String(serviceId),
+            severity: 'medium',
+          }),
+        }),
+      () =>
+        fetch(`${baseUrl}/api/incidents/${incidentId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ severity: 'high' }),
+        }),
+      () =>
+        fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ status: 'acknowledged' }),
+        }),
+      () =>
+        fetch(`${baseUrl}/api/incidents/${incidentId}/link-deployment`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ deploymentId: String(deploymentId) }),
+        }),
+      () =>
+        fetch(`${baseUrl}/api/incidents/${incidentId}/comments`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ message: 'Transactional comment.' }),
+        }),
+    ];
+
+    for (let i = 0; i < requestFactories.length; i += 1) {
+      capturedSessions = [];
+      const res = await requestFactories[i]();
+      assert.ok(res.status === 200 || res.status === 201);
+
+      const session = tracker.sessions[i];
+      assert.ok(session);
+      assert.equal(session.startCalls, 1);
+      assert.equal(session.commitCalls, 1);
+      assert.equal(session.abortCalls, 0);
+      assert.equal(session.endCalls, 1);
+      assert.ok(capturedSessions.length >= 2);
+      assert.ok(
+        capturedSessions.every((s) => s === session),
+        'Expected all writes in operation to share exact session'
+      );
+    }
+
+    assert.equal(tracker.startCalls, 5);
+    assert.equal(tracker.commitCalls, 5);
+    assert.equal(tracker.abortCalls, 0);
+    assert.equal(tracker.endCalls, 5);
+  });
+
+  it('aborts and rolls back createIncident transaction when IncidentTimeline write fails', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+    let auditCalled = false;
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-create-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.create = async (payload, opts) => {
+      seenSessions.push(opts?.session);
+      return [
+        new Incident({ _id: new mongoose.Types.ObjectId(), ...payload[0] }),
+      ];
+    };
+    IncidentTimeline.create = async (_payload, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Timeline insert failed');
+    };
+    AuditLog.create = async () => {
+      auditCalled = true;
+      return [];
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        title: 'Create rollback test',
+        description: 'Timeline write fails after Incident.create.',
+        service: String(serviceId),
+        severity: 'high',
+      }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(auditCalled, false);
+    assert.equal(tracker.sessions.length, 1);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('aborts and rolls back updateIncident transaction when IncidentTimeline write fails', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+    let auditCalled = false;
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-update-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+
+    Incident.findById = async () => {
+      const doc = new Incident({
+        _id: incidentId,
+        title: 'Update rollback test',
+        description: 'Testing rollback on timeline failure in updateIncident.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'low',
+        status: 'open',
+      });
+      doc.save = async (opts) => {
+        seenSessions.push(opts?.session);
+        return doc;
+      };
+      return doc;
+    };
+    IncidentTimeline.create = async (_payload, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Severity timeline write failed');
+    };
+    AuditLog.create = async () => {
+      auditCalled = true;
+      return [];
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ severity: 'critical' }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(auditCalled, false);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('aborts updateIncidentStatus on timeline or audit failure, and aborts without timeline/audit writes on 409 stale status', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-status-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+
+    // 1. Timeline failure after atomic status update succeeds -> abort
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      const seenSessions = [];
+      let auditCalled = false;
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Incident.findById = async () =>
+        new Incident({
+          _id: incidentId,
+          title: 'Status timeline fail test',
+          description: 'Aborting status change when timeline insert fails.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: 'open',
+        });
+      Incident.findOneAndUpdate = async (_filter, update, opts) => {
+        seenSessions.push(opts?.session);
+        return new Incident({
+          _id: incidentId,
+          title: 'Status timeline fail test',
+          description: 'Aborting status change when timeline insert fails.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: update.$set.status,
+        });
+      };
+      IncidentTimeline.create = async (_payload, opts) => {
+        seenSessions.push(opts?.session);
+        throw new Error('Status timeline failed');
+      };
+      AuditLog.create = async () => {
+        auditCalled = true;
+        return [];
+      };
+
+      const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'acknowledged' }),
+      });
+
+      assert.equal(res.status, 500);
+      assert.equal(auditCalled, false);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+      assert.equal(seenSessions.length, 2);
+      assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+    }
+
+    // 2. Audit failure after status + timeline succeed -> abort
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      const seenSessions = [];
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Incident.findById = async () =>
+        new Incident({
+          _id: incidentId,
+          title: 'Status audit fail test',
+          description: 'Aborting status change when audit insert fails.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: 'open',
+        });
+      Incident.findOneAndUpdate = async (_filter, update, opts) => {
+        seenSessions.push(opts?.session);
+        return new Incident({
+          _id: incidentId,
+          title: 'Status audit fail test',
+          description: 'Aborting status change when audit insert fails.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: update.$set.status,
+        });
+      };
+      IncidentTimeline.create = async (payload, opts) => {
+        seenSessions.push(opts?.session);
+        return payload;
+      };
+      AuditLog.create = async (_payload, opts) => {
+        seenSessions.push(opts?.session);
+        throw new Error('Status audit failed');
+      };
+
+      const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'investigating' }),
+      });
+
+      assert.equal(res.status, 500);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+      assert.equal(seenSessions.length, 3);
+      assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+    }
+
+    // 3. Stale conditional status update returns null -> 409, abort, zero timeline/audit writes
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      let timelineCalled = false;
+      let auditCalled = false;
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Incident.findById = async () =>
+        new Incident({
+          _id: incidentId,
+          title: 'Stale status inside tx test',
+          description: 'Ensuring 409 aborts transaction without side writes.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: 'open',
+        });
+      Incident.findOneAndUpdate = async (_filter, _update, opts) => {
+        assert.equal(opts?.session, tracker.sessions[0]);
+        return null;
+      };
+      IncidentTimeline.create = async () => {
+        timelineCalled = true;
+        return [];
+      };
+      AuditLog.create = async () => {
+        auditCalled = true;
+        return [];
+      };
+
+      const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ status: 'acknowledged' }),
+      });
+
+      assert.equal(res.status, 409);
+      assert.equal(timelineCalled, false);
+      assert.equal(auditCalled, false);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+    }
+  });
+
+  it('aborts linkDeploymentToIncident on timeline or audit failure with same session', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const deploymentId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-link-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    Deployment.findById = async () =>
+      new Deployment({
+        _id: deploymentId,
+        service: serviceId,
+        environment: 'production',
+        version: 'v4.0.0',
+        commitSha: 'abcdef1',
+        initiatedBy: adminId,
+      });
+
+    // 1. Timeline write fails
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      const seenSessions = [];
+      let auditCalled = false;
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Incident.findById = async () => {
+        const doc = new Incident({
+          _id: incidentId,
+          title: 'Link timeline fail',
+          description: 'Rollback deployment link on timeline failure.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: 'open',
+        });
+        doc.save = async (opts) => {
+          seenSessions.push(opts?.session);
+          return doc;
+        };
+        return doc;
+      };
+      IncidentTimeline.create = async (_payload, opts) => {
+        seenSessions.push(opts?.session);
+        throw new Error('Link timeline failed');
+      };
+      AuditLog.create = async () => {
+        auditCalled = true;
+        return [];
+      };
+
+      const res = await fetch(
+        `${baseUrl}/api/incidents/${incidentId}/link-deployment`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ deploymentId: String(deploymentId) }),
+        }
+      );
+
+      assert.equal(res.status, 500);
+      assert.equal(auditCalled, false);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+      assert.equal(seenSessions.length, 2);
+      assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+    }
+
+    // 2. Audit write fails
+    {
+      const tracker = {
+        sessions: [],
+        startCalls: 0,
+        commitCalls: 0,
+        abortCalls: 0,
+        endCalls: 0,
+      };
+      const seenSessions = [];
+
+      mongoose.startSession = async () => createMockSession(tracker);
+      Incident.findById = async () => {
+        const doc = new Incident({
+          _id: incidentId,
+          title: 'Link audit fail',
+          description: 'Rollback deployment link on audit failure.',
+          service: serviceId,
+          reportedBy: adminId,
+          severity: 'medium',
+          status: 'open',
+        });
+        doc.save = async (opts) => {
+          seenSessions.push(opts?.session);
+          return doc;
+        };
+        return doc;
+      };
+      IncidentTimeline.create = async (payload, opts) => {
+        seenSessions.push(opts?.session);
+        return payload;
+      };
+      AuditLog.create = async (_payload, opts) => {
+        seenSessions.push(opts?.session);
+        throw new Error('Link audit failed');
+      };
+
+      const res = await fetch(
+        `${baseUrl}/api/incidents/${incidentId}/link-deployment`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ deploymentId: String(deploymentId) }),
+        }
+      );
+
+      assert.equal(res.status, 500);
+      assert.equal(tracker.commitCalls, 0);
+      assert.equal(tracker.abortCalls, 1);
+      assert.equal(tracker.endCalls, 1);
+      assert.equal(seenSessions.length, 3);
+      assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+    }
+  });
+
+  it('aborts addIncidentComment when AuditLog write fails and preserves original error + ends session', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-comment-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    Incident.findById = async () =>
+      new Incident({
+        _id: incidentId,
+        title: 'Comment rollback test',
+        description: 'Testing rollback of comment timeline when audit fails.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'low',
+        status: 'open',
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    IncidentTimeline.create = async (payload, opts) => {
+      seenSessions.push(opts?.session);
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...payload[0],
+        }),
+      ];
+    };
+    AuditLog.create = async (_payload, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Comment audit failed');
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/comments`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ message: 'Should roll back on audit failure.' }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 2);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('runInTransaction avoids nested transactions and preserves primary error even if abort/endSession fail', async () => {
+    const outerSession = createMockSession();
+    const reused = await runInTransaction(
+      async (session) => {
+        assert.equal(session, outerSession);
+        return 'ok';
+      },
+      {
+        session: outerSession,
+        startSession: () => {
+          throw new Error('Should not start nested session');
+        },
+      }
+    );
+    assert.equal(reused, 'ok');
+    assert.equal(outerSession.startCalls, 0);
+    assert.equal(outerSession.commitCalls, 0);
+    assert.equal(outerSession.endCalls, 0);
+
+    let ended = false;
+    const failingSession = {
+      startTransaction() {},
+      async commitTransaction() {},
+      async abortTransaction() {
+        throw new Error('Abort error');
+      },
+      async endSession() {
+        ended = true;
+        throw new Error('End session error');
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        runInTransaction(
+          async () => {
+            throw new Error('Primary domain failure');
+          },
+          { startSession: async () => failingSession }
+        ),
+      /Primary domain failure/
+    );
+    assert.equal(ended, true);
+  });
+
+  it('aborts and rolls back createIncident transaction when AuditLog write fails', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-create-audit-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.create = async (payload, opts) => {
+      seenSessions.push(opts?.session);
+      return [
+        new Incident({ _id: new mongoose.Types.ObjectId(), ...payload[0] }),
+      ];
+    };
+    IncidentTimeline.create = async (payload, opts) => {
+      seenSessions.push(opts?.session);
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...payload[0],
+        }),
+      ];
+    };
+    AuditLog.create = async (_payload, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Create audit failed');
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        title: 'Create audit rollback test',
+        description: 'Audit write fails after incident and timeline inserts.',
+        service: String(serviceId),
+        severity: 'high',
+      }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(tracker.sessions.length, 1);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 3);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('aborts and rolls back updateIncident transaction when AuditLog write fails', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-update-audit-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.findById = async () => {
+      const doc = new Incident({
+        _id: incidentId,
+        title: 'Update audit rollback test',
+        description: 'Testing rollback on audit failure in updateIncident.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'low',
+        status: 'open',
+      });
+      doc.save = async (opts) => {
+        seenSessions.push(opts?.session);
+        return doc;
+      };
+      return doc;
+    };
+    IncidentTimeline.create = async (payload, opts) => {
+      seenSessions.push(opts?.session);
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...payload[0],
+        }),
+      ];
+    };
+    AuditLog.create = async (_payload, opts) => {
+      seenSessions.push(opts?.session);
+      throw new Error('Update audit failed');
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ severity: 'high' }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(tracker.sessions.length, 1);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 3);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('aborts updateIncident when the second timeline write (assignment) fails after severity_change succeeds', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+    const timelineEventAttempts = [];
+    let auditCalled = false;
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-update-second-tl-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.findById = async () => {
+      const doc = new Incident({
+        _id: incidentId,
+        title: 'Second timeline fail in updateIncident',
+        description: 'Testing rollback when assignment timeline fails.',
+        service: serviceId,
+        reportedBy: adminId,
+        assignedTo: null,
+        severity: 'low',
+        status: 'open',
+      });
+      doc.save = async (opts) => {
+        seenSessions.push(opts?.session);
+        return doc;
+      };
+      return doc;
+    };
+    IncidentTimeline.create = async (payload, opts) => {
+      const entry = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      timelineEventAttempts.push(entry.eventType);
+      if (timelineEventAttempts.length === 2) {
+        throw new Error('Assignment timeline write failed');
+      }
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...entry,
+        }),
+      ];
+    };
+    AuditLog.create = async () => {
+      auditCalled = true;
+      return [];
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        severity: 'critical',
+        assignedTo: String(devOneId),
+      }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(auditCalled, false);
+    assert.deepEqual(timelineEventAttempts, ['severity_change', 'assignment']);
+    assert.equal(tracker.sessions.length, 1);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 3);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
+  });
+
+  it('aborts updateIncidentStatus when the second timeline write (resolved) fails after status_change succeeds', async () => {
+    const adminToken = signToken(usersById.get(String(adminId)));
+    const serviceId = new mongoose.Types.ObjectId();
+    const incidentId = new mongoose.Types.ObjectId();
+    const tracker = {
+      sessions: [],
+      startCalls: 0,
+      commitCalls: 0,
+      abortCalls: 0,
+      endCalls: 0,
+    };
+    const seenSessions = [];
+    const timelineEventAttempts = [];
+    let auditCalled = false;
+
+    Service.findById = async () =>
+      new Service({
+        _id: serviceId,
+        name: 'tx-status-second-tl-rollback',
+        environment: 'production',
+        isActive: true,
+        owner: adminId,
+      });
+    mongoose.startSession = async () => createMockSession(tracker);
+    Incident.findById = async () =>
+      new Incident({
+        _id: incidentId,
+        title: 'Second timeline fail in updateIncidentStatus',
+        description: 'Testing rollback when resolved timeline fails.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'high',
+        status: 'investigating',
+        startedAt: new Date('2026-12-10T08:00:00.000Z'),
+      });
+    Incident.findOneAndUpdate = async (_filter, update, opts) => {
+      seenSessions.push(opts?.session);
+      return new Incident({
+        _id: incidentId,
+        title: 'Second timeline fail in updateIncidentStatus',
+        description: 'Testing rollback when resolved timeline fails.',
+        service: serviceId,
+        reportedBy: adminId,
+        severity: 'high',
+        status: update.$set.status,
+        startedAt: new Date('2026-12-10T08:00:00.000Z'),
+        resolvedAt: update.$set.resolvedAt,
+        resolutionSummary: update.$set.resolutionSummary,
+      });
+    };
+    IncidentTimeline.create = async (payload, opts) => {
+      const entry = unwrapCreateDoc(payload);
+      seenSessions.push(opts?.session);
+      timelineEventAttempts.push(entry.eventType);
+      if (timelineEventAttempts.length === 2) {
+        throw new Error('Resolved timeline write failed');
+      }
+      return [
+        new IncidentTimeline({
+          _id: new mongoose.Types.ObjectId(),
+          ...entry,
+        }),
+      ];
+    };
+    AuditLog.create = async () => {
+      auditCalled = true;
+      return [];
+    };
+
+    const res = await fetch(`${baseUrl}/api/incidents/${incidentId}/status`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        status: 'resolved',
+        resolutionSummary: 'Mitigated and rolled back.',
+      }),
+    });
+
+    assert.equal(res.status, 500);
+    assert.equal(auditCalled, false);
+    assert.deepEqual(timelineEventAttempts, ['status_change', 'resolved']);
+    assert.equal(tracker.sessions.length, 1);
+    assert.equal(tracker.startCalls, 1);
+    assert.equal(tracker.commitCalls, 0);
+    assert.equal(tracker.abortCalls, 1);
+    assert.equal(tracker.endCalls, 1);
+    assert.equal(seenSessions.length, 3);
+    assert.ok(seenSessions.every((s) => s === tracker.sessions[0]));
   });
 });
