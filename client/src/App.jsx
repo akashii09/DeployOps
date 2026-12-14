@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
 import PublicOnlyRoute from './components/PublicOnlyRoute';
+import AuditLogsPage from './pages/AuditLogsPage';
 import DashboardPage from './pages/DashboardPage';
 import DeploymentDetailPage from './pages/DeploymentDetailPage';
 import DeploymentsPage from './pages/DeploymentsPage';
@@ -27,6 +28,7 @@ function App() {
         <Route path="/deployments/:id" element={<DeploymentDetailPage />} />
         <Route path="/incidents" element={<IncidentsListPage />} />
         <Route path="/incidents/:id" element={<IncidentDetailPage />} />
+        <Route path="/audit-logs" element={<AuditLogsPage />} />
       </Route>
 
       <Route path="/" element={<Navigate to="/dashboard" replace />} />

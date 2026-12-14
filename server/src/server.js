@@ -8,6 +8,7 @@ const serviceRoutes = require('./routes/serviceRoutes');
 const deploymentRoutes = require('./routes/deploymentRoutes');
 const incidentRoutes = require('./routes/incidentRoutes');
 const dashboardRoutes = require('./routes/dashboardRoutes');
+const auditRoutes = require('./routes/auditRoutes');
 const { apiRateLimiter } = require('./middleware/rateLimitMiddleware');
 const { notFoundHandler, errorHandler } = require('./middleware/errorMiddleware');
 
@@ -41,6 +42,7 @@ app.use('/api/services', serviceRoutes);
 app.use('/api/deployments', deploymentRoutes);
 app.use('/api/incidents', incidentRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/audit-logs', auditRoutes);
 
 // 404 and centralized error handling
 app.use(notFoundHandler);

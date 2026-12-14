@@ -6,6 +6,7 @@ import {
   LogOut,
   Menu,
   Rocket,
+  ScrollText,
   Server,
   X,
 } from 'lucide-react';
@@ -169,6 +170,25 @@ function DashboardLayout({ title, subtitle, headerActions, children }) {
             <AlertTriangle size={17} aria-hidden="true" />
             <span>Incidents</span>
           </NavLink>
+
+          {user?.role === 'admin' && (
+            <>
+              <div className="sidebar-nav-section sidebar-nav-section-spaced">
+                Administration
+              </div>
+
+              <NavLink
+                to="/audit-logs"
+                onClick={() => handleCloseMobileNav()}
+                className={({ isActive }) =>
+                  `nav-item ${isActive ? 'nav-item-active' : ''}`
+                }
+              >
+                <ScrollText size={17} aria-hidden="true" />
+                <span>Audit Logs</span>
+              </NavLink>
+            </>
+          )}
         </nav>
 
         <div className="sidebar-footer">
