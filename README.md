@@ -1,112 +1,138 @@
 # DeployOps — Cloud Deployment & Incident Management System
 
-DeployOps is a MERN-stack Cloud Deployment and Incident Management MVP designed to manage services, track simulated deployment lifecycles, coordinate operational incidents, and enforce role-based access control with append-only audit logging.
+DeployOps is a MERN-stack Cloud Deployment and Incident Management MVP built to manage application services, track simulated deployment lifecycles, coordinate operational incidents with chronological timelines, enforce role-based access control (RBAC), and inspect administrative audit trails.
+
+- **GitHub Repository**: https://github.com/akashii09/DeployOps
 
 ---
 
-## Implemented Features
+## Key Features
 
-- **Authentication & Security**
-  - JWT authentication (HS256) with `bcryptjs` password hashing and explicit `passwordHash` exclusion from API serialization.
-  - Public registration (`POST /api/auth/register`) always assigns the read-only `viewer` role.
-  - Rate limiting on authentication routes (`20` requests / `15` min) and general `/api` routes (`300` requests / `15` min), with `/api/health` excluded from the general API limiter.
-- **Role-Based Access Control (RBAC)**
-  - **Admin**: Global read/write access across services, deployments, incidents, and the dashboard.
-  - **Developer**: Shared read access to the service catalog; can create services and edit/deactivate services they own. Deployment and incident operations are restricted by service ownership (developers can change incident status when they own the associated service; assignment alone does not grant that permission).
-  - **Viewer**: Global read-only access across the dashboard, service catalog, deployments, and incidents.
+- **Authentication & Role-Based Access Control (`/login`, `/register`, `/api/auth`)**
+  - HS256 JWT authentication with `bcryptjs` password hashing (`10` salt rounds) and `passwordHash` omitted from API responses.
+  - Public registration (`POST /api/auth/register`) always assigns the read-only `viewer` role regardless of client payload.
+  - Transactional CLI script (`npm run seed:admin`) for bootstrapping the first `admin` account safely.
 - **Operations Dashboard (`/dashboard`, `GET /api/dashboard/summary`)**
-  - Environment-filterable KPIs (`development`, `staging`, `production`), deployment success rate, status/severity breakdowns, and recent deployments and incidents scoped by role.
-- **Service Catalog (`/services`, `/services/:id`, `/api/services`)**
-  - Paginated search, filtering, and sorting; service creation, editing, and soft-deactivation (`isActive`); and protection against changing a service's `environment` after deployments exist.
-- **Deployment Lifecycle Tracking (`/deployments`, `/deployments/:id`, `/api/deployments`)**
-  - Create pending deployment records (`version`, `commitSha`, `branch`, `releaseNotes`) for active services and transition them through the simulated lifecycle (`pending` -> `in_progress` -> `successful` / `failed`).
-  - **Note on simulation**: Deployments represent tracked workflow state transitions in MongoDB. DeployOps does **not** provision infrastructure or trigger real deployments on AWS, Azure, GCP, or Kubernetes.
+  - Environment-filterable KPIs (`development`, `staging`, `production`), deployment success rate, status/severity breakdowns, and recent deployments and incidents scoped to the user's role.
+- **Services Management (`/services`, `/services/:id`, `/api/services`)**
+  - Shared service catalog with paginated search, filtering, sorting, service creation, editing, soft-deactivation (`isActive`), and protection against changing a service's `environment` after deployments reference it.
+- **Deployment Management (`/deployments`, `/deployments/:id`, `/api/deployments`)**
+  - Create pending deployment records (`version`, `commitSha`, `branch`, `releaseNotes`) for active services and transition them through a simulated workflow lifecycle (`pending` -> `in_progress` -> `successful` / `failed`).
+  - *Note*: Deployments track state transitions in MongoDB only; DeployOps does not provision cloud infrastructure or trigger real CI/CD pipelines.
 - **Incident Management & Timeline (`/incidents`, `/incidents/:id`, `/api/incidents`)**
-  - Paginated incident listing with search, multi-field filtering, and sorting; incident creation linked to active services and optional deployments; chronological read-only timeline (API-capped at `100` events); and status lifecycle transitions (`open` -> `acknowledged` / `investigating` -> `resolved` -> `open` / `closed`) requiring a `resolutionSummary` upon resolution.
-- **Append-Only Audit Logs (`AuditLog` model)**
-  - Records user/system events (`auth`, `service`, `deployment`, `incident`, and `timeline` mutations) in a separate append-only collection.
+  - Paginated incident listing with search, multi-field filtering, sorting, incident creation linked to active services and optional deployments, chronological read-only timeline (capped at `100` events per detail response), and lifecycle transitions (`open` -> `acknowledged` / `investigating` -> `resolved` -> `open` / `closed`) requiring a `resolutionSummary` upon resolution.
+- **Admin Audit Logs Dashboard (`/audit-logs`, `GET /api/audit-logs`)**
+  - Append-only `AuditLog` collection recording authentication, bootstrap, service, deployment, incident, and timeline events.
+  - Admin-only UI supporting filtering (`action`, `targetModel`, `targetId`, `actor`, `actorType`, `status`, UTC `from`/`to` date range), sorting, pagination (`20` entries per page by default), and expandable sanitized JSON metadata inspection.
 
 ---
 
-## Tech Stack & Architecture
+## Tech Stack
 
-- **Frontend (`client/`)**: React 19, Vite 8, React Router 7, Axios, Lucide React
-- **Backend (`server/`)**: Node.js, Express 5, Mongoose 9, Zod 4, `jsonwebtoken`, `bcryptjs`, `helmet`, `cors`, `express-rate-limit`
-- **Database**: MongoDB Atlas (via Mongoose)
+- **Frontend (`client/`)**: React `19`, Vite `8`, React Router `7`, Axios, Lucide React
+- **Backend (`server/`)**: Node.js, Express `5`, Mongoose `9`, Zod `4`, `jsonwebtoken`, `bcryptjs`, `helmet`, `cors`, `express-rate-limit`, `dotenv`, `nodemon`
+- **Database**: MongoDB (Atlas or local replica-set deployment for transactional bootstrap)
 
-### Architecture Overview
+---
 
-Requests flow through a layered client-server pipeline:
+## Architecture Overview & Project Structure
+
+Requests move through a layered client–server pipeline:
 
 ```text
-React + React Router
-  → Axios API client
-  → Express REST API
-  → Authentication, RBAC, Zod validation and error-handling middleware
-  → Controllers and business services
-  → Mongoose models
-  → MongoDB Atlas
+React + React Router (client/)
+  -> Axios client (Bearer token from sessionStorage, 401 expiry handling)
+  -> Express 5 REST API (server/)
+  -> Helmet, CORS, rate limiters, JWT authentication, RBAC & Zod validation
+  -> Controllers & business services (ownership & lifecycle rules)
+  -> Mongoose 9 models (User, Service, Deployment, Incident, IncidentTimeline, AuditLog)
+  -> MongoDB
 ```
 
-At startup, the backend validates required environment configuration and connects to MongoDB before starting its HTTP listener. Data persistence is structured across six Mongoose models: `User`, `Service`, `Deployment`, `Incident`, `IncidentTimeline`, and `AuditLog`.
+At startup, the backend validates environment requirements (`validateStartupEnv()`) and establishes the MongoDB connection before listening for HTTP traffic.
 
 ```text
 DeployOps/
-├── client/                  # React + Vite frontend
+├── client/                              # React + Vite frontend
 │   ├── src/
-│   │   ├── components/      # Shared UI, modals (services, deployments, incidents)
-│   │   ├── context/         # AuthContext session management
-│   │   ├── hooks/           # Custom hooks (useAuth)
-│   │   ├── layouts/         # AuthLayout and responsive DashboardLayout
-│   │   ├── pages/           # Dashboard, Services, Deployments, Incidents, Auth pages
-│   │   ├── services/        # Axios client & API modules
-│   │   └── utils/           # Constants, formatters, API error helpers
-├── server/                  # Express + Mongoose REST API
+│   │   ├── components/                  # Route guards, KPI/status badges, forms, modals
+│   │   │   └── incidents/               # Incident creation and status modals
+│   │   ├── context/                     # AuthContext session management
+│   │   ├── hooks/                       # useAuth hook
+│   │   ├── layouts/                     # AuthLayout and responsive DashboardLayout
+│   │   ├── pages/                       # Dashboard, Services, Deployments, Incidents, AuditLogs, Auth pages
+│   │   ├── services/                    # Axios client and API service modules
+│   │   └── utils/                       # Constants, formatters, API error/param helpers
+│   ├── index.html
+│   ├── package.json
+│   └── vite.config.js
+├── server/                              # Express + Mongoose REST API
+│   ├── scripts/
+│   │   └── seedAdmin.js                 # One-time transactional first-admin bootstrap CLI
 │   ├── src/
-│   │   ├── config/          # Environment loader (env.js) & MongoDB connection (db.js)
-│   │   ├── controllers/     # HTTP request handlers
-│   │   ├── middleware/      # Auth, RBAC, Zod validation, rate limits, error handling
-│   │   ├── models/          # User, Service, Deployment, Incident, IncidentTimeline, AuditLog
-│   │   ├── routes/          # Express routers mounted under /api/*
-│   │   ├── services/        # Business logic & ownership enforcement
-│   │   ├── tests/           # Node test runner suites (node --test)
-│   │   └── utils/           # Serializers, constants, ApiError
-└── docs/                    # Project documentation directory
+│   │   ├── config/                      # Environment loader/validator (env.js) & DB connection (db.js)
+│   │   ├── controllers/                 # Express request handlers
+│   │   ├── middleware/                  # authenticate, authorize, Zod validation, rate limits, errorHandler
+│   │   ├── models/                      # User, Service, Deployment, Incident, IncidentTimeline, AuditLog
+│   │   ├── routes/                      # Express routers mounted under /api/*
+│   │   ├── services/                    # Business logic, ownership enforcement, audit logging
+│   │   ├── tests/                       # Node test runner suites (node --test)
+│   │   └── utils/                       # DTO serializers, constants, ApiError
+│   ├── .env.example
+│   └── package.json
+└── docs/                                # Documentation directory
 ```
 
 ---
 
-## Local Setup
+## User Roles & Permissions
+
+| Role | Services | Deployments | Incidents | Dashboard & Audit Logs |
+| :--- | :--- | :--- | :--- | :--- |
+| **Admin** | List, view, create (with optional `owner` assignment), edit any service, deactivate any service | List, view, create for any active service, update status | List, view, create, update, assign, comment, link deployments, change status | Global dashboard metrics; exclusive access to `/audit-logs` and `GET /api/audit-logs` |
+| **Developer** | Shared read access to catalog; create services (owner forced to self); edit and deactivate **only services they own** | View/create/update status **only for services they own** | List, view, create, update, comment, link deployments, and change status **only for services they own** *(assignment alone does not grant status-change permission)* | Dashboard service catalog counts globally; deployment and incident data scoped to owned services; no access to Audit Logs (`403`) |
+| **Viewer** | Global read-only catalog access | Global read-only access | Global read-only access | Global read-only dashboard metrics; all write endpoints and Audit Logs return `403` |
+
+---
+
+## Local Installation & Setup
 
 ### Prerequisites
-- Node.js (v20+ recommended for native `node --test` and `fetch`)
+
+- Node.js (`v20+` recommended for native `node --test` and `fetch`)
 - npm
-- A MongoDB Atlas cluster URI (or local MongoDB URI)
+- MongoDB Atlas cluster URI (or a local MongoDB replica set if running `seed:admin` transactions)
 
 ### 1. Install Dependencies
+
 ```bash
 npm --prefix server install
 npm --prefix client install
 ```
 
 ### 2. Configure Environment Variables
-Copy the backend environment template and fill in your local values:
+
+Copy the backend environment template and populate it locally:
+
 ```bash
 cp server/.env.example server/.env
 ```
 
-Edit `server/.env` with your own credentials:
-- `PORT` — API port (defaults to `5001`)
-- `NODE_ENV` — environment name (`development`)
-- `MONGO_URI` — MongoDB connection string targeting the `deployops` database
-- `JWT_SECRET` — secret string used to sign HS256 JWT tokens; required for server startup, must contain at least `32` non-whitespace characters, and is validated during startup (never commit or expose an actual secret)
-- `JWT_EXPIRES_IN` — JWT lifetime (`30m` by default)
+Required and optional environment variable names read by `server/src/config/env.js`:
+
+- `PORT` — HTTP port for the Express API (defaults to `5001`)
+- `NODE_ENV` — runtime environment name (defaults to `development`)
+- `MONGO_URI` — MongoDB connection string (required for DB connection and `seed:admin`)
+- `JWT_SECRET` — secret used to sign HS256 JWTs; **required for server startup**, validated to contain at least `32` non-whitespace characters
+- `JWT_EXPIRES_IN` — JWT expiration window (defaults to `30m`)
 - `CLIENT_URL` — allowed CORS origin (defaults to `http://localhost:5173`)
 
-Optional frontend environment override:
-- By default, `client/src/services/axiosClient.js` targets `http://localhost:5001/api`. You can override this with `VITE_API_BASE_URL` in a `client/.env` file if needed.
+Optional frontend override (`client/src/services/axiosClient.js`):
+
+- `VITE_API_BASE_URL` — API base URL if different from the default `http://localhost:5001/api` (can be set in `client/.env`)
 
 ### 3. First Admin Setup
+
 Public registration (`POST /api/auth/register`) creates read-only `viewer` accounts only. To bootstrap the initial `admin` account on a fresh database, run the one-time CLI seed command:
 
 ```bash
@@ -122,68 +148,107 @@ ADMIN_NAME="Your Name" ADMIN_EMAIL="admin@example.com" ADMIN_PASSWORD="your-stro
 - Once the first admin exists, the CLI does not need to be run again and refuses to overwrite or reset existing accounts.
 
 ### 4. Run Locally
-Start the backend API server (requires a valid `MONGO_URI` and `JWT_SECRET` in `server/.env`):
+
+Start the backend API server (in `server/`, requires valid `MONGO_URI` and `JWT_SECRET`):
+
 ```bash
 npm --prefix server run dev
 ```
-Or run without nodemon:
+
+Or without `nodemon`:
+
 ```bash
 npm --prefix server start
 ```
 
 Start the frontend Vite development server in a second terminal:
+
 ```bash
 npm --prefix client run dev
 ```
 
-Confirm the API health endpoint responds on `GET /api/health` (port `5001` by default) and open `http://localhost:5173` in your browser.
+Verify `GET http://localhost:5001/api/health` returns `200 OK`, then open `http://localhost:5173` in your browser.
 
 ---
 
 ## Testing & Build Verification
 
-Run the backend test suite:
+### Backend Tests
+
 ```bash
 npm --prefix server test
 ```
-*(Executes `node --test src/tests/*.test.js`.)*
 
-Run the frontend production build:
+Runs `node --test src/tests/*.test.js`. Verified result across the 10 backend test files (`auth`, `services`, `deployments`, `incidents`, `dashboard`, `auditLogs`, `models`, `env`, `db`, `seedAdmin`):
+
+- **127 tests passed, 0 failed, 0 skipped across 17 suites** (`node --test`).
+- Note: These suites test HTTP endpoints, authorization, validation, serializers, transaction rollback behavior, and schemas using mocked Mongoose model operations rather than a live MongoDB Atlas cluster.
+
+### Frontend Production Build
+
 ```bash
 npm --prefix client run build
 ```
-*(Executes `vite build` into `client/dist/`.)*
 
-### Testing Evidence
+Executes `vite build` into `client/dist/`. Verified result:
 
-- **Backend (`npm --prefix server test`)**: `110` tests passed, `0` failed, across `15` suites using Node's built-in test runner (`node --test`). These suites use mocked Mongoose operations rather than running against a live MongoDB Atlas instance.
-- **Frontend (`npm --prefix client run build`)**: Production build succeeded using `Vite 8.4.2` (`2310` modules transformed). Vite emits a bundle-size warning because the minified JavaScript bundle (`500.33 kB`) is slightly above Vite's `500 kB` warning threshold. There is no automated frontend test suite.
+- **Build succeeded** with `Vite 8.4.2` (`2312` modules transformed).
+- Vite emits a chunk-size warning because the minified JavaScript bundle (`519.97 kB`) exceeds Vite's default `500 kB` threshold.
+
+---
+
+## API Overview
+
+| Group | Base Path | Endpoints | Access |
+| :--- | :--- | :--- | :--- |
+| **Health** | `/api/health` | `GET /` | Public (excluded from general `/api` limiter) |
+| **Auth** | `/api/auth` | `POST /register`, `POST /login`, `GET /me` | Public (`register`/`login` rate-limited); authenticated for `/me` |
+| **Dashboard** | `/api/dashboard` | `GET /summary` | Authenticated (`admin`, `developer`, `viewer`) |
+| **Services** | `/api/services` | `GET /`, `GET /:id`, `POST /`, `PATCH /:id`, `PATCH /:id/deactivate` | Authenticated; read for all roles, write for `admin` & `developer` (owner-restricted) |
+| **Deployments** | `/api/deployments` | `GET /`, `GET /:id`, `POST /`, `PATCH /:id/status` | Authenticated; `admin` global, `developer` owner-scoped, `viewer` read-only |
+| **Incidents** | `/api/incidents` | `GET /`, `GET /:id`, `POST /`, `PATCH /:id`, `PATCH /:id/status`, `POST /:id/comments`, `POST /:id/link-deployment` | Authenticated; `admin` global, `developer` owner-scoped, `viewer` read-only |
+| **Audit Logs** | `/api/audit-logs` | `GET /` | Authenticated `admin` only (`403` for `developer` & `viewer`) |
 
 ---
 
 ## Code0 AI-Assisted Development
 
-Code0 was used as a development and review assistant during key design and audit checkpoints. The implementation and verification were independently carried out by the developer:
+Code0 assisted with design/code review and analysis across key architectural checkpoints, while the developer independently implemented and verified the application:
 
-1. **MongoDB Schema Design Review**: Code0 assisted with reviewing schema structure, relationships, validation rules, and indexes. The developer independently implemented and verified the resulting application behavior.
-2. **REST API Design Review**: Code0 assisted with reviewing REST API contracts, request/response structures, validation, and endpoint behavior. The developer independently verified the implementation through backend tests and application workflows.
-3. **Authentication and RBAC Security Audit**: Code0 assisted with reviewing JWT authentication, password handling, role permissions, ownership checks, and security controls. The developer independently verified the implementation through tests and role-based browser workflows.
-4. **Incident Lifecycle Architecture Review**: Code0 assisted with reviewing incident transitions, authorization rules, timeline events, and resolution/reopening behavior. The developer independently verified the implemented lifecycle through browser workflows and backend tests.
+1. **MongoDB Schema Design Review**: Reviewed schema relationships, validation rules, and indexes.
+2. **REST API Design Review**: Reviewed endpoint contracts, request/response structures, validation, and error handling.
+3. **Authentication and RBAC Security Audit**: Analyzed JWT verification, password handling, role permissions, and service-ownership checks.
+4. **Incident Lifecycle Architecture Review**: Reviewed incident status transitions, timeline event recording, and resolution/reopening behavior.
 
 ---
 
-## Repository and Screenshots
+## Security Measures Implemented
 
-- **GitHub repository**: https://github.com/akashii09/DeployOps
-- **Application screenshots**: To be added.
+- **Password Security**: `bcryptjs` (`10` salt rounds), minimum `8`-character password validation, `select: false` on `User.passwordHash`, and explicit DTO serialization excluding credentials.
+- **JWT Hardening**: Tokens pinned to `HS256` on signing and verification, `30m` default expiration, `JWT_SECRET` startup check enforcing at least `32` non-whitespace characters, and active-account verification on login and every authenticated request.
+- **Authorization & Input Validation**: Route-level `authenticate` and `authorize(...)` middleware paired with service-layer ownership verification; `.strict()` Zod schemas on bodies, params, and query strings; and regex metacharacter escaping for search queries.
+- **HTTP Hardening & Rate Limiting**: `helmet` security headers, explicit `CLIENT_URL` CORS configuration, `authRateLimiter` (`20` req / `15` min) on `/api/auth/register` and `/api/auth/login`, and `apiRateLimiter` (`300` req / `15` min) on `/api` (excluding `/api/health`).
+- **Audit Trail Safeguards**: `AuditLog` entries enforce `immutable: true` and block update/delete hooks at the Mongoose application layer, and `auditLogSerializer.js` recursively strips sensitive metadata keys (`password`, `token`, `secret`, `apiKey`, `privateKey`, `mongoUri`, `connectionString`, etc.) before returning DTOs to Admins.
+- **Frontend Safety**: Admin route and sidebar checks prevent non-admin UI requests to `/api/audit-logs`, `AbortController` + request ID guards prevent stale responses, and audit metadata renders strictly as text via `JSON.stringify` inside `<pre>` without `dangerouslySetInnerHTML`.
 
 ---
 
 ## Known Limitations
 
-- **Simulated deployment lifecycle**: Deployment status changes update MongoDB workflow state only and do not provide real cloud provider (AWS, Azure, GCP) or CI/CD deployment integration.
-- **Mocked backend tests**: The suites under `server/src/tests/` use mocked Mongoose operations for offline HTTP/unit testing rather than running against a live MongoDB Atlas instance.
-- **No automated frontend test suite**: `client/package.json` includes dev/build/preview scripts only; there are no automated Vitest/React Testing Library tests or lint scripts configured yet.
-- **Remaining incident UI controls**: Backend endpoints exist for incident editing/assignment (`PATCH /api/incidents/:id`), adding comments (`POST /api/incidents/:id/comments`), and linking deployments after creation (`POST /api/incidents/:id/link-deployment`), but these actions are not exposed in the frontend UI yet.
-- **No user-directory endpoint**: The backend does not expose an endpoint to list active developers by name or email, so user IDs in resource views appear as `You` or shortened ObjectIds and incident creation omits an assignee dropdown.
-- **No password reset or refresh-token mechanism**: Users authenticate with short-lived HS256 JWT tokens (`30m` default) without refresh tokens or self-service password reset flows.
+- **Simulated deployment lifecycle**: Deployment status transitions update MongoDB records only; there is no integration with AWS, Azure, GCP, Kubernetes, or external CI/CD runners.
+- **Mocked backend tests**: Backend unit/HTTP tests use mocked Mongoose operations; live end-to-end tests against a real MongoDB Atlas database are not automated in the suite.
+- **No automated frontend test suite**: `client/package.json` includes `dev`, `build`, and `preview` scripts only (no Vitest/React Testing Library tests or ESLint script configured yet).
+- **Incomplete incident actions in the frontend UI**: The backend implements `PATCH /api/incidents/:id` (edit/assign), `POST /api/incidents/:id/comments`, and `POST /api/incidents/:id/link-deployment`, but those actions are not yet exposed in the React UI.
+- **No user-directory API**: Because there is no endpoint listing active users by name or email, resource tables display `You` or shortened ObjectIds for owners/initiators and incident creation does not provide a developer picker dropdown.
+- **Application-level audit immutability**: `AuditLog` append-only protections operate inside Express/Mongoose middleware rather than cryptographic hash-chaining or database-level WORM storage rules.
+- **No refresh tokens or password reset**: Sessions rely on short-lived HS256 JWTs (`30m` default) stored in browser `sessionStorage`, without refresh tokens or self-service password reset.
+
+---
+
+## Future Improvements
+
+- Expose frontend controls for incident editing/assignment, timeline comments, and post-creation deployment linking.
+- Add an authenticated user-directory endpoint (`admin`/`developer` lookup) so UI tables and assignee fields show names directly.
+- Add automated frontend unit/component tests (Vitest + React Testing Library) and optional end-to-end Playwright coverage.
+- Split the Vite frontend bundle via route-based lazy loading (`React.lazy`) to bring initial chunk sizes below `500 kB`.
+- Connect deployment state transitions to webhook or CI/CD runner integrations for real infrastructure pipelines.
