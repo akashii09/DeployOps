@@ -6,6 +6,12 @@ DeployOps is a MERN-stack Cloud Deployment and Incident Management MVP built to 
 
 ---
 
+## Demo Video
+
+- [Watch DeployOps Demo](https://drive.google.com/file/d/1DAXkLyqn7Tbwi27LX3GP2WDd9kE5I7VE/view?usp=drivesdk)
+
+---
+
 ## Key Features
 
 - **Authentication & Role-Based Access Control (`/login`, `/register`, `/api/auth`)**
@@ -192,7 +198,7 @@ npm --prefix client run build
 
 Executes `vite build` into `client/dist/`. Current build artifacts in `client/dist/` (`Vite 8.4.2`):
 
-- **Build output present**: `client/dist/assets/index-DHmucD-i.js` (`554.69 kB` / `554,689` bytes) and `client/dist/assets/index-DjSiiNwg.css` (`36.02 kB` / `36,020` bytes).
+- **Build output present**: `client/dist/assets/index-DHmucD-i.js` (`554.68 kB` / `554,689` bytes) and `client/dist/assets/index-DjSiiNwg.css` (`36.02 kB` / `36,020` bytes).
 - Because the minified JavaScript bundle exceeds Vite's default `500 kB` threshold, Vite emits an advisory chunk-size warning only; this is not a functional failure or runtime error.
 
 ---
@@ -212,14 +218,41 @@ Executes `vite build` into `client/dist/`. Current build artifacts in `client/di
 
 ---
 
-## Code0 AI-Assisted Development
+## AI Development Experience — Code0
 
-Code0 assisted with design/code review and analysis across key architectural checkpoints, while the developer independently implemented and verified the application:
+Code0 (CodeZero) was used strictly as an AI design and code-review assistant across three focused read-only sessions rather than as an autonomous code generator. Each recommendation and finding was evaluated independently before deciding whether to implement a fix, clarify documentation, or accept the trade-off as a known MVP boundary.
 
-1. **MongoDB Schema Design Review**: Reviewed schema relationships, validation rules, and indexes.
-2. **REST API Design Review**: Reviewed endpoint contracts, request/response structures, validation, and error handling.
-3. **Authentication and RBAC Security Audit**: Analyzed JWT verification, password handling, role permissions, and service-ownership checks.
-4. **Incident Lifecycle Architecture Review**: Reviewed incident status transitions, timeline event recording, and resolution/reopening behavior.
+### 1. REST API Design and Backend Review
+
+Reviewed the Express/Mongoose REST API architecture, authorization rules, JWT configuration, error handling, and remaining edge cases across controllers, services, and middleware:
+
+- [01 — REST API review prompt](docs/code0-evidence/01-rest-api-review-prompt.jpeg)
+- [02 — Authorization alignment findings](docs/code0-evidence/02-authorization-findings.jpeg)
+- [03 — JWT security and auth lifecycle findings](docs/code0-evidence/03-jwt-security-review.jpeg)
+- [04 — MVP limitations and prioritized improvements](docs/code0-evidence/04-remaining-improvements.jpeg)
+- [05 — Overall Code0 MVP assessment](docs/code0-evidence/05-code0-project-assesement.jpeg)
+
+### 2. MongoDB Schema Design
+
+Evaluated proposed Mongoose schemas, field constraints, `ObjectId` references versus embedded documents, indexing strategies, and pre-implementation verification checks for `User`, `Service`, `Deployment`, `Incident`, `IncidentTimeline`, and `AuditLog`:
+
+- [06 — MongoDB schema design review prompt](docs/code0-evidence/06-mongodb-schema-prompt.jpeg)
+- [07 — Collection schema proposals (`User` and `Service`)](docs/code0-evidence/07-database-schema.jpeg)
+- [08 — Collection relationships and index recommendations](docs/code0-evidence/08-schema-relationships-indexes.jpeg)
+- [09 — Pre-implementation checklist and design trade-offs](docs/code0-evidence/09-schema-design-explanations.jpeg)
+
+### 3. Authentication and RBAC Security Review
+
+Audited JWT generation/verification, password hashing, `authenticate`/`authorize` middleware, service-ownership enforcement, Zod input validation, rate limiting, and remaining medium-severity security limitations:
+
+- [10 — Authentication and RBAC security review prompt](docs/code0-evidence/10-auth-rbac-security-review.jpeg)
+- [11 — Verified authentication and RBAC controls](docs/code0-evidence/11-auth-rbac-security-review.jpeg)
+- [12 — Confirmed medium-severity security limitations](docs/code0-evidence/12-confirmed-security-vulnerabilities.jpeg)
+
+### Implemented Decisions vs. Deferred Findings
+
+- **Implemented and independently tested**: Startup `JWT_SECRET` enforcement (`32+` non-whitespace characters in `server/src/config/env.js`), explicit service-ownership and role checks, normalized `ObjectId`-referenced schemas across the six collections, accurate RBAC documentation, centralized error sanitization, and offline mocked test coverage (`173` passing tests across `19` suites).
+- **Evaluated and intentionally deferred (not all findings were fixed)**: The existing developer service-ownership rule for incident status transitions was retained and documented rather than restricting status changes to assignees only; likewise, per-account login lockout, server-side JWT revocation/blacklisting, refresh tokens, password reset/MFA, and character-class password complexity rules remain documented MVP limitations rather than implemented features.
 
 ---
 
